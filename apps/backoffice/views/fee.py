@@ -1,9 +1,10 @@
 import uuid
 from decimal import Decimal
 
-from django.db.models import Q, Sum
+from django.db.models import Q, Sum, OuterRef, Exists
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
+from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -11,6 +12,7 @@ from apps.fee.models import FeeType, FeeTemplateItem, FeeTemplate, FeeCollection
     FeeInstallmentItem, LateFeeRule, FeeConcession, StudentFeeAssignment, StudentFee, StudentFeePayment, FeePlan, \
     FeePlanInstallment, FeePlanGrade, FeeTemplateCollectionPlan, StudentFeeSummary
 from apps.school.models.school import AcademicYear, Grade, Student
+from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
 from shared.utils.fee import generate_student_fees
@@ -4366,6 +4368,10 @@ class StudentFeeDetailAPIView(APIView):
                 "status": fee.status,
             }
         )
+DEFAULT_FEE_BATCH_SIZE = 50
+MAX_FEE_BATCH_SIZE = 200
+
+
 class GenerateStudentFeesAPIView(APIView):
 
     permission_classes = [
@@ -4378,71 +4384,214 @@ class GenerateStudentFeesAPIView(APIView):
     def post(self, request):
 
         school = request.school
+        fee_template_id = request.data.get("fee_template_id")
 
-        fee_template = FeeTemplate.objects.filter(
-            id=request.data.get(
-                "fee_template_id",
-            ),
-            school=school,
-        ).first()
+        application_logger.info(
+            "generate_student_fees_started",
+            user_id=str(request.user.id),
+            school_id=str(school.id) if school else None,
+            fee_template_id=fee_template_id,
+        )
 
-        if fee_template is None:
+        try:
+
+            # --------------------------------------------------
+            # Batch size
+            # --------------------------------------------------
+
+            try:
+                batch_size = int(request.data.get("batch_size") or DEFAULT_FEE_BATCH_SIZE)
+            except (TypeError, ValueError):
+                return CustomResponse.errorResponse(
+                    description="batch_size must be a number.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            batch_size = max(1, min(batch_size, MAX_FEE_BATCH_SIZE))
+
+            # --------------------------------------------------
+            # Fee template
+            # --------------------------------------------------
+
+            if not fee_template_id:
+                return CustomResponse.errorResponse(
+                    description="fee_template_id is required.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            fee_template_uuid = parse_uuid(fee_template_id)
+
+            if fee_template_uuid is None:
+                return CustomResponse.errorResponse(
+                    description="Invalid fee_template_id.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            fee_template = FeeTemplate.objects.select_related(
+                "grade",
+                "academic_year",
+            ).filter(
+                id=fee_template_uuid,
+                school=school,
+            ).first()
+
+            if fee_template is None:
+                return CustomResponse.errorResponse(
+                    description="Fee template not found.",
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if not fee_template.is_active:
+                return CustomResponse.errorResponse(
+                    description="Fee template is inactive. Activate it before generating fees.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if not FeeTemplateItem.objects.filter(
+                fee_template=fee_template,
+            ).exists():
+                return CustomResponse.errorResponse(
+                    description="Add fee items to this template before generating fees.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # --------------------------------------------------
+            # Students: ACTIVE in this grade/year, split into
+            # "already have fees" and "pending" in ONE query
+            # --------------------------------------------------
+
+            active_students = Student.objects.filter(
+                school=school,
+                academic_year=fee_template.academic_year,
+                grade=fee_template.grade,
+                status=Student.Status.ACTIVE,
+            )
+
+            total_students = active_students.count()
+
+            if total_students == 0:
+                return CustomResponse.errorResponse(
+                    description="No active students found in this grade for this academic year.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            has_fees = StudentFee.objects.filter(
+                student_id=OuterRef("pk"),
+                fee_template=fee_template,
+                is_deleted=False,
+            )
+
+            pending_students = active_students.annotate(
+                has_fees=Exists(has_fees),
+            ).filter(
+                has_fees=False,
+            ).order_by(
+                "name",
+                "id",
+            )
+
+            batch = list(pending_students[:batch_size])
+
+            # --------------------------------------------------
+            # Concession per student (StudentFeeAssignment)
+            # --------------------------------------------------
+
+            concession_by_student = {
+                assignment.student_id: assignment.concession
+                for assignment in StudentFeeAssignment.objects.select_related(
+                    "concession",
+                ).filter(
+                    fee_template=fee_template,
+                    student_id__in=[student.id for student in batch],
+                    is_deleted=False,
+                )
+            }
+
+            # --------------------------------------------------
+            # Generate this batch
+            # --------------------------------------------------
+
+            generated = 0
+            failed_students = []
+
+            for student in batch:
+
+                try:
+
+                    created_fees = generate_student_fees(
+                        student=student,
+                        fee_template=fee_template,
+                        concession=concession_by_student.get(student.id),
+                    )
+
+                    if created_fees:
+                        generated += 1
+
+                except Exception as student_error:
+
+                    failed_students.append(
+                        {
+                            "student_id": str(student.id),
+                            "name": student.name,
+                            "admission_number": student.admission_number,
+                            "error": str(student_error),
+                        }
+                    )
+
+            remaining = pending_students.count()
+            is_complete = remaining == 0
+
+            application_logger.info(
+                "generate_student_fees_batch_completed",
+                user_id=str(request.user.id),
+                school_id=str(school.id),
+                fee_template_id=str(fee_template.id),
+                total_students=total_students,
+                processed=len(batch),
+                generated=generated,
+                failed=len(failed_students),
+                remaining=remaining,
+            )
+
+            if is_complete:
+                description = "Fees generated for all students."
+            elif failed_students and not generated:
+                description = "Fee generation failed for this batch. Check failed students."
+            else:
+                description = f"Batch done. {remaining} students remaining."
+
+            return CustomResponse.successResponse(
+                description=description,
+                data={
+                    "fee_template": {
+                        "id": str(fee_template.id),
+                        "name": fee_template.name,
+                        "grade": fee_template.grade.name,
+                        "academic_year": fee_template.academic_year.name,
+                    },
+                    "total_students": total_students,
+                    "processed": len(batch),
+                    "generated": generated,
+                    "failed": len(failed_students),
+                    "failed_students": failed_students,
+                    "remaining": remaining,
+                    "is_complete": is_complete,
+                },
+            )
+
+        except Exception as e:
+
+            application_logger.exception(
+                "generate_student_fees_failed",
+                user_id=str(request.user.id),
+                fee_template_id=fee_template_id,
+                error=str(e),
+            )
 
             return CustomResponse.errorResponse(
-                description="Fee template not found.",
+                description="Something went wrong while generating student fees.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-
-        print("=" * 80)
-        print("Fee Template :", fee_template.id)
-        print("School :", fee_template.school)
-        print("Academic Year :", fee_template.academic_year)
-        print("Grade :", fee_template.grade)
-
-        students = Student.objects.filter(
-            school=school,
-            academic_year=fee_template.academic_year,
-            grade=fee_template.grade,
-        )
-
-        print("Students Count :", students.count())
-
-        for student in students:
-
-            print(
-                "Student ID :", student.id,
-                "Name :", student.name,
-                "Grade :", student.grade_id,
-                "Academic Year :", student.academic_year_id,
-            )
-
-        print("=" * 80)
-
-        generated_count = 0
-
-        for student in students:
-
-            print(
-                f"Generating fees for : {student.name}"
-            )
-
-            generate_student_fees(
-                student=student,
-                fee_template=fee_template,
-            )
-
-            generated_count += 1
-
-        print("Generated Count :", generated_count)
-
-        return CustomResponse.successResponse(
-
-            description="Student fees generated successfully.",
-
-            data={
-                "students_processed": generated_count,
-            },
-
-        )
 
 class CollectFeeAPIView(APIView):
 

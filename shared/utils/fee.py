@@ -19,6 +19,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from shared.utils.logger import application_logger, payment_logger
 
 
+
 def generate_student_fees(
     *,
     student,
@@ -39,6 +40,35 @@ def generate_student_fees(
 
     try:
         with transaction.atomic():
+
+            # ---------------------------------------------------------
+            # Skip if this student already has fees for this template.
+            # Lock the student row first so two runs at the same moment
+            # cannot both pass this check.
+            # ---------------------------------------------------------
+
+            type(student).objects.select_for_update().filter(
+                id=student.id,
+            ).first()
+
+            already_generated = StudentFee.objects.filter(
+                student=student,
+                fee_template=fee_template,
+                is_deleted=False,
+            ).exists()
+
+            if already_generated:
+
+                application_logger.info(
+                    "student_fee_generation_skipped",
+                    extra={
+                        "student_id": str(student.id),
+                        "fee_template_id": str(fee_template.id),
+                        "reason": "already_generated",
+                    },
+                )
+
+                return []
 
             # ---------------------------------------------------------
             # Fetch fee items

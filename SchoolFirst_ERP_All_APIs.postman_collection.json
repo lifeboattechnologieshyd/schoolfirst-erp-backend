@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "fdfaea4e-a907-43e2-82e4-ab5ae873d709",
+    "_postman_id": "9b0ea1c2-d431-41fd-80af-5aa91ae590ce",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -1056,7 +1056,7 @@
                 }
               ]
             },
-            "description": "View: AcademicCalendarListAPIView (apps.calendar.views.events)\nPermission: calendar.view\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: AcademicCalendarListAPIView (apps.calendar.views.events)\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -1132,7 +1132,7 @@
                 }
               ]
             },
-            "description": "View: CalendarEventListAPIView (apps.calendar.views.events)\nPermission: calendar.view\nApp API: uses {{parentToken}}.\nRequired query params: student_id\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: CalendarEventListAPIView (apps.calendar.views.events)\nApp API: uses {{parentToken}}.\nRequired query params: student_id\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -5411,6 +5411,51 @@
               ]
             },
             "description": "View: ActivitiesListAPIView (apps.backoffice.views.activities)\nPermission: activity.view\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Activities Update [PUT]",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/activities/:activity_id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "activities",
+                ":activity_id"
+              ],
+              "variable": [
+                {
+                  "key": "activity_id",
+                  "value": "{{activityId}}"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"date\": \"2026-11-26\",\n  \"title\": \"Sample title\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: ActivitiesUpdateAPIView (apps.backoffice.views.activities)\nPermission: activity.update\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -13864,7 +13909,7 @@
                 }
               ]
             },
-            "description": "View: TeacherInboxAPIView (apps.backoffice.views.messaging)\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: TeacherInboxAPIView (apps.backoffice.views.messaging)\nPermission: messaging.inbox.view\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -13897,7 +13942,7 @@
                 }
               ]
             },
-            "description": "View: TeacherConversationParentAPIView (apps.backoffice.views.messaging)\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: TeacherConversationParentAPIView (apps.backoffice.views.messaging)\nPermission: messaging.conversation.view\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -13947,7 +13992,7 @@
                 }
               ]
             },
-            "description": "View: TeacherMessageLISTAPIView (apps.backoffice.views.messaging)\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: TeacherMessageLISTAPIView (apps.backoffice.views.messaging)\nPermission: messaging.message.view\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -14041,7 +14086,7 @@
                 }
               ]
             },
-            "description": "View: TeacherMessageSendAPIView (apps.backoffice.views.messaging)\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: TeacherMessageSendAPIView (apps.backoffice.views.messaging)\nPermission: messaging.message.send\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -14088,7 +14133,7 @@
                 }
               }
             },
-            "description": "View: TeacherConversationPriorityAPIView (apps.backoffice.views.messaging)\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: TeacherConversationPriorityAPIView (apps.backoffice.views.messaging)\nPermission: messaging.conversation.update\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -14113,7 +14158,7 @@
                 "profile"
               ]
             },
-            "description": "View: MyChatProfileAPIView (apps.backoffice.views.messaging)\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: MyChatProfileAPIView (apps.backoffice.views.messaging)\nPermission: messaging.profile.view\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -14153,7 +14198,7 @@
                 }
               }
             },
-            "description": "View: SaveMyChatProfileAPIView (apps.backoffice.views.messaging)\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: SaveMyChatProfileAPIView (apps.backoffice.views.messaging)\nPermission: messaging.profile.update\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -15254,7 +15299,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Sample name\",\n  \"address\": \"Sample address\",\n  \"city\": \"Sample city\",\n  \"state\": \"Sample state\",\n  \"status\": \"ACTIVE\",\n  \"primary_color\": \"Sample primary color\",\n  \"secondary_color\": \"Sample secondary color\",\n  \"principal_name\": \"Sample principal name\",\n  \"principal_email\": \"test@example.com\",\n  \"email\": \"test@example.com\",\n  \"logo\": \"https://example.com/file.png\",\n  \"board\": \"Sample board\",\n  \"website\": \"Sample website\",\n  \"country\": \"Sample country\",\n  \"pincode\": \"Sample pincode\"\n}",
+              "raw": "{\n  \"name\": \"Sample name\",\n  \"address\": \"Sample address\",\n  \"city\": \"Sample city\",\n  \"state\": \"Sample state\",\n  \"status\": \"ACTIVE\",\n  \"primary_color\": \"Sample primary color\",\n  \"secondary_color\": \"Sample secondary color\",\n  \"principal_name\": \"Sample principal name\",\n  \"principal_email\": \"test@example.com\",\n  \"email\": \"test@example.com\",\n  \"logo\": \"https://example.com/file.png\",\n  \"board\": \"Sample board\",\n  \"website\": \"Sample website\",\n  \"country\": \"Sample country\",\n  \"pincode\": \"Sample pincode\",\n  \"latitude\": 1,\n  \"longitude\": 1\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -17218,7 +17263,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"organization_id\": \"{{organizationId}}\",\n  \"name\": \"Sample name\",\n  \"code\": \"Sample code\",\n  \"board\": \"Sample board\",\n  \"email\": \"test@example.com\",\n  \"phone_number\": 1,\n  \"address\": \"Sample address\",\n  \"city\": \"Sample city\",\n  \"state\": \"Sample state\",\n  \"country\": \"Sample country\",\n  \"primary_color\": \"Sample primary color\",\n  \"secondary_color\": \"Sample secondary color\"\n}",
+              "raw": "{\n  \"organization_id\": \"{{organizationId}}\",\n  \"name\": \"Sample name\",\n  \"code\": \"Sample code\",\n  \"board\": \"Sample board\",\n  \"email\": \"test@example.com\",\n  \"phone_number\": 1,\n  \"address\": \"Sample address\",\n  \"city\": \"Sample city\",\n  \"state\": \"Sample state\",\n  \"country\": \"Sample country\",\n  \"primary_color\": \"Sample primary color\",\n  \"secondary_color\": \"Sample secondary color\",\n  \"longitude\": 1,\n  \"latitude\": 1\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -17263,7 +17308,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Sample name\",\n  \"address\": \"Sample address\",\n  \"city\": \"Sample city\",\n  \"state\": \"Sample state\",\n  \"status\": \"ACTIVE\",\n  \"primary_color\": \"Sample primary color\",\n  \"secondary_color\": \"Sample secondary color\",\n  \"principal_name\": \"Sample principal name\",\n  \"principal_email\": \"test@example.com\",\n  \"email\": \"test@example.com\",\n  \"logo\": \"https://example.com/file.png\",\n  \"board\": \"Sample board\",\n  \"website\": \"Sample website\",\n  \"country\": \"Sample country\",\n  \"pincode\": \"Sample pincode\"\n}",
+              "raw": "{\n  \"name\": \"Sample name\",\n  \"address\": \"Sample address\",\n  \"city\": \"Sample city\",\n  \"state\": \"Sample state\",\n  \"status\": \"ACTIVE\",\n  \"primary_color\": \"Sample primary color\",\n  \"secondary_color\": \"Sample secondary color\",\n  \"principal_name\": \"Sample principal name\",\n  \"principal_email\": \"test@example.com\",\n  \"email\": \"test@example.com\",\n  \"logo\": \"https://example.com/file.png\",\n  \"board\": \"Sample board\",\n  \"website\": \"Sample website\",\n  \"country\": \"Sample country\",\n  \"pincode\": \"Sample pincode\",\n  \"latitude\": 1,\n  \"longitude\": 1\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -21429,6 +21474,11 @@
     },
     {
       "key": "feedId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "activityId",
       "value": "",
       "type": "string"
     },
