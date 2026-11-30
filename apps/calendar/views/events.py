@@ -13,10 +13,8 @@ class AcademicCalendarListAPIView(APIView):
 
     permission_classes = [
         IsAuthenticated,
-        HasPermission,
     ]
 
-    required_permission = "calendar.view"
 
     def get(self, request):
 
@@ -128,10 +126,8 @@ class CalendarEventListAPIView(APIView):
 
     permission_classes = [
         IsAuthenticated,
-        HasPermission,
     ]
 
-    required_permission = "calendar.view"
 
     def get(self, request):
 
