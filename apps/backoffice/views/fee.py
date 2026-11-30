@@ -4367,6 +4367,10 @@ class StudentFeeDetailAPIView(APIView):
                 "status": fee.status,
             }
         )
+DEFAULT_FEE_BATCH_SIZE = 50
+MAX_FEE_BATCH_SIZE = 200
+
+
 class GenerateStudentFeesAPIView(APIView):
 
     permission_classes = [
@@ -4391,12 +4395,27 @@ class GenerateStudentFeesAPIView(APIView):
         try:
 
             # --------------------------------------------------
+            # Batch size
+            # --------------------------------------------------
+
+            try:
+                batch_size = int(request.data.get("batch_size") or DEFAULT_FEE_BATCH_SIZE)
+            except (TypeError, ValueError):
+                return CustomResponse.errorResponse(
+                    description="batch_size must be a number.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            batch_size = max(1, min(batch_size, MAX_FEE_BATCH_SIZE))
+
+            # --------------------------------------------------
             # Fee template
             # --------------------------------------------------
 
             if not fee_template_id:
                 return CustomResponse.errorResponse(
                     description="fee_template_id is required.",
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
 
             fee_template_uuid = parse_uuid(fee_template_id)
@@ -4404,6 +4423,7 @@ class GenerateStudentFeesAPIView(APIView):
             if fee_template_uuid is None:
                 return CustomResponse.errorResponse(
                     description="Invalid fee_template_id.",
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
 
             fee_template = FeeTemplate.objects.select_related(
@@ -4417,6 +4437,7 @@ class GenerateStudentFeesAPIView(APIView):
             if fee_template is None:
                 return CustomResponse.errorResponse(
                     description="Fee template not found.",
+                    status=status.HTTP_404_NOT_FOUND,
                 )
 
             if not fee_template.is_active:
@@ -4434,28 +4455,44 @@ class GenerateStudentFeesAPIView(APIView):
                 )
 
             # --------------------------------------------------
-            # Students: ACTIVE, same school, grade, academic year
+            # Students: ACTIVE in this grade/year, split into
+            # "already have fees" and "pending" in ONE query
             # --------------------------------------------------
 
-            students = list(
-                Student.objects.filter(
-                    school=school,
-                    academic_year=fee_template.academic_year,
-                    grade=fee_template.grade,
-                    status=Student.Status.ACTIVE,
-                ).order_by(
-                    "name",
-                )
+            active_students = Student.objects.filter(
+                school=school,
+                academic_year=fee_template.academic_year,
+                grade=fee_template.grade,
+                status=Student.Status.ACTIVE,
             )
 
-            if not students:
+            total_students = active_students.count()
+
+            if total_students == 0:
                 return CustomResponse.errorResponse(
                     description="No active students found in this grade for this academic year.",
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+            has_fees = StudentFee.objects.filter(
+                student_id=OuterRef("pk"),
+                fee_template=fee_template,
+                is_deleted=False,
+            )
+
+            pending_students = active_students.annotate(
+                has_fees=Exists(has_fees),
+            ).filter(
+                has_fees=False,
+            ).order_by(
+                "name",
+                "id",
+            )
+
+            batch = list(pending_students[:batch_size])
+
             # --------------------------------------------------
-            # Concession per student (from StudentFeeAssignment)
+            # Concession per student (StudentFeeAssignment)
             # --------------------------------------------------
 
             concession_by_student = {
@@ -4464,21 +4501,19 @@ class GenerateStudentFeesAPIView(APIView):
                     "concession",
                 ).filter(
                     fee_template=fee_template,
-                    student_id__in=[student.id for student in students],
+                    student_id__in=[student.id for student in batch],
                     is_deleted=False,
                 )
             }
 
             # --------------------------------------------------
-            # Generate (each student on their own; one failure
-            # does not stop the rest)
+            # Generate this batch
             # --------------------------------------------------
 
             generated = 0
-            skipped = 0
             failed_students = []
 
-            for student in students:
+            for student in batch:
 
                 try:
 
@@ -4490,8 +4525,6 @@ class GenerateStudentFeesAPIView(APIView):
 
                     if created_fees:
                         generated += 1
-                    else:
-                        skipped += 1
 
                 except Exception as student_error:
 
@@ -4504,25 +4537,27 @@ class GenerateStudentFeesAPIView(APIView):
                         }
                     )
 
+            remaining = pending_students.count()
+            is_complete = remaining == 0
+
             application_logger.info(
-                "generate_student_fees_completed",
+                "generate_student_fees_batch_completed",
                 user_id=str(request.user.id),
                 school_id=str(school.id),
                 fee_template_id=str(fee_template.id),
-                total_students=len(students),
+                total_students=total_students,
+                processed=len(batch),
                 generated=generated,
-                skipped=skipped,
                 failed=len(failed_students),
+                remaining=remaining,
             )
 
-            if failed_students and not generated and not skipped:
-                description = "Fee generation failed for all students."
-            elif failed_students:
-                description = "Student fees generated with some failures."
-            elif generated:
-                description = "Student fees generated successfully."
+            if is_complete:
+                description = "Fees generated for all students."
+            elif failed_students and not generated:
+                description = "Fee generation failed for this batch. Check failed students."
             else:
-                description = "All students already have fees for this template."
+                description = f"Batch done. {remaining} students remaining."
 
             return CustomResponse.successResponse(
                 description=description,
@@ -4533,11 +4568,13 @@ class GenerateStudentFeesAPIView(APIView):
                         "grade": fee_template.grade.name,
                         "academic_year": fee_template.academic_year.name,
                     },
-                    "total_students": len(students),
+                    "total_students": total_students,
+                    "processed": len(batch),
                     "generated": generated,
-                    "skipped": skipped,
                     "failed": len(failed_students),
                     "failed_students": failed_students,
+                    "remaining": remaining,
+                    "is_complete": is_complete,
                 },
             )
 
@@ -4554,7 +4591,6 @@ class GenerateStudentFeesAPIView(APIView):
                 description="Something went wrong while generating student fees.",
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-
 
 class CollectFeeAPIView(APIView):
 
