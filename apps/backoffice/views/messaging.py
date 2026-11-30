@@ -20,6 +20,7 @@ from apps.messaging.helpers import (
 )
 from apps.messaging.models import Conversation, Message, StaffChatProfile
 from shared.mixins import CustomPageNumberPagination, CustomResponse
+from shared.permissions import HasPermission
 from shared.utils.logger import application_logger
 
 
@@ -83,7 +84,8 @@ def build_parent_summary(conversation):
 #  GET messaging/inbox?filter=ALL|UNREAD|HIGH_PRIORITY&search=
 # =====================================================================
 class TeacherInboxAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated,HasPermission]
+    required_permission = "messaging.inbox.view"
 
     def get(self, request):
         staff, error_response = get_staff_or_error(request)
@@ -179,7 +181,8 @@ class TeacherInboxAPIView(APIView):
 #  GET messaging/conversations/<id>/parent
 # =====================================================================
 class TeacherConversationParentAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated,HasPermission]
+    required_permission = "messaging.conversation.view"
 
     def get(self, request, conversation_id):
         staff, error_response = get_staff_or_error(request)
@@ -230,7 +233,8 @@ class TeacherConversationParentAPIView(APIView):
 #  CHAT - LIST / SEND MESSAGES (teacher side)
 # =====================================================================
 class TeacherMessageLISTAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated,HasPermission]
+    required_permission = "messaging.message.view"
 
     def get(self, request, conversation_id):
         staff, error_response = get_staff_or_error(request)
@@ -257,7 +261,8 @@ class TeacherMessageLISTAPIView(APIView):
 
 
 class TeacherMessageSendAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "messaging.message.send"
 
     def post(self, request, conversation_id):
         staff, error_response = get_staff_or_error(request)
@@ -288,7 +293,8 @@ class TeacherMessageSendAPIView(APIView):
 #  PUT messaging/conversations/<id>/priority  {"is_high_priority": true}
 # =====================================================================
 class TeacherConversationPriorityAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "messaging.conversation.update"
 
     def put(self, request, conversation_id):
         staff, error_response = get_staff_or_error(request)
@@ -328,7 +334,8 @@ class TeacherConversationPriorityAPIView(APIView):
 #  GET messaging/profile, PUT messaging/profile/save
 # =====================================================================
 class MyChatProfileAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated,HasPermission]
+    required_permission = "messaging.profile.view"
 
     def get(self, request):
         staff, error_response = get_staff_or_error(request)
@@ -354,7 +361,8 @@ class MyChatProfileAPIView(APIView):
 
 
 class SaveMyChatProfileAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "messaging.profile.update"
 
     def put(self, request):
         staff, error_response = get_staff_or_error(request)
