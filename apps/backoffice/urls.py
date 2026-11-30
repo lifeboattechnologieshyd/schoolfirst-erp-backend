@@ -1,6 +1,6 @@
 from django.urls import path
 
-from apps.backoffice.views.activities import ActivitiesCreateAPIView, ActivitiesListAPIView
+from apps.backoffice.views.activities import ActivitiesCreateAPIView, ActivitiesListAPIView, ActivitiesUpdateAPIView
 from apps.backoffice.views.assignment import CreateAssignmentAPIView, AssignmentListAPIView, AssignmentUpdateAPIView, \
     TeacherAssignmentSubmissionListAPIView, TeacherCheckAssignmentAPIView
 from apps.backoffice.views.attendance import StaffAttendanceListAPIView, BulkMarkStaffAttendanceAPIView, \
@@ -786,6 +786,8 @@ urlpatterns = [
     path("activities/create",ActivitiesCreateAPIView.as_view()),
 
     path("activities",ActivitiesListAPIView.as_view(),),
+
+    path("activities/<uuid:activity_id>", ActivitiesUpdateAPIView.as_view(), ),
 
     path("vocabbee/dashboard",DashboardAPIView.as_view(),),
 
