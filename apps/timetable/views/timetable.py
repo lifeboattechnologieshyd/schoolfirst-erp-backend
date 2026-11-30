@@ -1,12 +1,16 @@
 import uuid
-from datetime import date
+from datetime import date, datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
+from django.db.models import Q
+from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
 from apps.school.models.school import Student
-from apps.timetable.models import TimetableEntry, TimetableSubstitution, TimetableTerm
+from apps.timetable.models import TimetableEntry, TimetableSubstitution, TimetableTerm, Timetable
+from shared.helpers.family_zone import get_kid, parse_uuid
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.utils.logger import application_logger
 
@@ -173,309 +177,281 @@ class TimetableTermLISTAPIView(APIView):
             return CustomResponse.errorResponse(
                 description="Failed to fetch timetable terms."
             )
+
+
+
+SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+
+WEEK_DAYS = [
+    TimetableEntry.DayOfWeek.MONDAY,
+    TimetableEntry.DayOfWeek.TUESDAY,
+    TimetableEntry.DayOfWeek.WEDNESDAY,
+    TimetableEntry.DayOfWeek.THURSDAY,
+    TimetableEntry.DayOfWeek.FRIDAY,
+    TimetableEntry.DayOfWeek.SATURDAY,
+    TimetableEntry.DayOfWeek.SUNDAY,
+]
+
+
+def id_name(obj):
+    if obj is None:
+        return None
+
+    return {
+        "id": str(obj.id),
+        "name": obj.name,
+    }
+
+
+def teacher_data(staff):
+    if staff is None:
+        return None
+
+    return {
+        "id": str(staff.id),
+        "employee_id": getattr(staff, "employee_id", None),
+        "name": staff.name,
+    }
+
+
+def period_data(period):
+    if period is None:
+        return None
+
+    return {
+        "id": str(period.id),
+        "name": period.name,
+        "period_number": period.period_number,
+        "start_time": period.start_time.strftime("%H:%M") if period.start_time else None,
+        "end_time": period.end_time.strftime("%H:%M") if period.end_time else None,
+        "is_break": period.is_break,
+    }
+
+
+def term_data(term):
+    if term is None:
+        return None
+
+    return {
+        "id": str(term.id),
+        "name": term.name,
+        "start_date": term.start_date,
+        "end_date": term.end_date,
+    }
+
+
+def resolve_term(student, term_id, reference_date):
+    """
+    Returns (term, error_message).
+      term_id given      -> that ACTIVE term of the student's school
+      otherwise          -> ACTIVE term of the student's academic year covering
+                            reference_date, else the latest ACTIVE term of that year
+    """
+
+    terms = TimetableTerm.objects.filter(
+        school_id=student.school_id,
+        status=TimetableTerm.Status.ACTIVE,
+    )
+
+    if term_id:
+
+        term_uuid = parse_uuid(term_id)
+
+        if term_uuid is None:
+            return None, "Invalid term_id."
+
+        term = terms.filter(id=term_uuid).first()
+
+        if term is None:
+            return None, "Timetable term not found."
+
+        return term, None
+
+    year_terms = terms.filter(
+        academic_year_id=student.academic_year_id,
+    )
+
+    term = year_terms.filter(
+        start_date__lte=reference_date,
+        end_date__gte=reference_date,
+    ).first()
+
+    if term is None:
+        term = year_terms.order_by("-start_date").first()
+
+    return term, None
+
+
 class TimetableAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+
+        student_id = request.query_params.get("student_id")
+        term_id = request.query_params.get("term_id")
+        date_value = request.query_params.get("date")
+
+        application_logger.info(
+            "student_timetable_started",
+            requested_by=str(request.user.id),
+            student_id=student_id,
+            term_id=term_id,
+            date=date_value,
+        )
+
         try:
 
-            application_logger.info(
-                "student_timetable_started",
-                extra={
-                    "requested_by": str(request.user.id),
-                },
-            )
-            print("========== TIMETABLE API ==========")
-            print("QUERY PARAMS:", request.GET)
-            print("STUDENT ID:", request.GET.get("student_id"))
-            print("TERM ID:", request.GET.get("term_id"))
-            print("DATE:", request.GET.get("date"))
-
-            # ==========================================================
-            # REQUEST PARAMETERS
-            # ==========================================================
-
-            student_id = request.GET.get("student_id")
-            term_id = request.GET.get("term_id")
-            date_value = request.GET.get("date")
-
-            # ==========================================================
-            # STUDENT ID VALIDATION
-            # ==========================================================
+            # --------------------------------------------------
+            # Student (must be this parent's child)
+            # --------------------------------------------------
 
             if not student_id:
-
                 return CustomResponse.errorResponse(
-                    description="student_id is required."
+                    description="student_id is required.",
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            try:
+            student = get_kid(student_id, request.user)
 
-                student_uuid = UUID(
-                    str(student_id)
-                )
-
-            except (
-                ValueError,
-                TypeError,
-                AttributeError,
-            ):
-
-                return CustomResponse.errorResponse(
-                    description="Invalid student_id."
-                )
-
-            # ==========================================================
-            # GET STUDENT
-            # ==========================================================
-
-            student = (
-                Student.objects
-                .filter(
-                    id=student_uuid,
-                    status=Student.Status.ACTIVE,
-                )
-                .select_related(
-                    "school",
-                    "branch",
-                    "academic_year",
-                    "grade",
-                    "section",
-                )
-                .first()
-            )
-
-            if not student:
+            if student is None:
 
                 application_logger.warning(
                     "student_timetable_failed",
-                    extra={
-                        "requested_by": str(
-                            request.user.id
-                        ),
-                        "student_id": str(
-                            student_id
-                        ),
-                        "reason": "student_not_found",
-                    },
+                    requested_by=str(request.user.id),
+                    student_id=student_id,
+                    reason="student_not_found_or_not_linked",
                 )
 
                 return CustomResponse.errorResponse(
-                    description="Student not found."
+                    description="Student not found.",
+                    status=status.HTTP_404_NOT_FOUND,
                 )
 
+            if not student.grade_id or not student.section_id:
 
-
-            # ==========================================================
-            # TERM VALIDATION
-            # ==========================================================
-
-            term = None
-
-            if term_id:
-
-                try:
-
-                    term_uuid = UUID(
-                        str(term_id)
-                    )
-
-                except (
-                    ValueError,
-                    TypeError,
-                    AttributeError,
-                ):
-
-                    return CustomResponse.errorResponse(
-                        description="Invalid term_id."
-                    )
-
-                term = (
-                    TimetableTerm.objects
-                    .filter(
-                        id=term_uuid,
-                        school=student.school,
-                        status=TimetableTerm.Status.ACTIVE,
-                    )
-                    .first()
+                application_logger.warning(
+                    "student_timetable_failed",
+                    requested_by=str(request.user.id),
+                    student_id=str(student.id),
+                    reason="student_class_not_assigned",
                 )
 
-                if not term:
+                return CustomResponse.errorResponse(
+                    description="Student is not assigned to a class yet.",
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-                    application_logger.warning(
-                        "student_timetable_failed",
-                        extra={
-                            "requested_by": str(
-                                request.user.id
-                            ),
-                            "student_id": str(
-                                student.id
-                            ),
-                            "term_id": str(
-                                term_id
-                            ),
-                            "reason": "term_not_found",
-                        },
-                    )
-
-                    return CustomResponse.errorResponse(
-                        description="Timetable term not found."
-                    )
-
-            # ==========================================================
-            # DATE VALIDATION
-            # ==========================================================
+            # --------------------------------------------------
+            # Date (optional)
+            # --------------------------------------------------
 
             selected_date = None
 
             if date_value:
-
                 try:
-
-                    selected_date = date.fromisoformat(
-                        str(date_value)
-                    )
-
-                except (
-                    ValueError,
-                    TypeError,
-                ):
-
+                    selected_date = date.fromisoformat(str(date_value))
+                except (ValueError, TypeError):
                     return CustomResponse.errorResponse(
-                        description=(
-                            "Invalid date. "
-                            "Use YYYY-MM-DD format."
-                        )
+                        description="Invalid date. Use YYYY-MM-DD format.",
                     )
 
-            # ==========================================================
-            # TIMETABLE ENTRIES
-            # ==========================================================
+            reference_date = selected_date or datetime.now(SCHOOL_TIME_ZONE).date()
 
-            entries = (
-                TimetableEntry.objects
-                .filter(
-                    timetable__school=student.school,
-                    grade_id=student.grade_id,
-                    section_id=student.section_id,
-                    status=TimetableEntry.Status.ACTIVE,
-                )
-                .select_related(
-                    "timetable",
-                    "timetable__term",
-                    "grade",
-                    "section",
-                    "subject",
-                    "teacher",
-                    "period",
-                )
-                .order_by(
-                    "day_of_week",
-                    "period__period_number",
-                )
-            )
+            # --------------------------------------------------
+            # Term
+            # --------------------------------------------------
 
-            # ==========================================================
-            # TERM FILTER
-            # ==========================================================
+            term, term_error = resolve_term(student, term_id, reference_date)
 
-            if term:
+            if term_error:
 
-                entries = entries.filter(
-                    timetable__term_id=term.id
+                application_logger.warning(
+                    "student_timetable_failed",
+                    requested_by=str(request.user.id),
+                    student_id=str(student.id),
+                    term_id=term_id,
+                    reason=term_error,
                 )
 
-            # ==========================================================
-            # DATE-SPECIFIC ENTRIES
-            # ==========================================================
-
-            if selected_date:
-
-                selected_day = (
-                    selected_date
-                    .strftime("%A")
-                    .upper()
+                return CustomResponse.errorResponse(
+                    description=term_error,
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
 
-                entries = entries.filter(
-                    day_of_week=selected_day
-                )
-
-            # ==========================================================
-            # GET ENTRY IDS
-            # ==========================================================
-
-            entry_ids = list(
-                entries.values_list(
-                    "id",
-                    flat=True,
-                )
-            )
-
-            # ==========================================================
-            # SUBSTITUTIONS
-            # ==========================================================
-
-            substitutions = {}
-
-            if selected_date and entry_ids:
-
-                substitution_queryset = (
-                    TimetableSubstitution.objects
-                    .filter(
-                        timetable_entry_id__in=entry_ids,
-                        date=selected_date,
-                        status=(
-                            TimetableSubstitution
-                            .Status
-                            .COMPLETED
-                        ),
-                    )
-                    .select_related(
-                        "original_teacher",
-                        "substitute_teacher",
-                    )
-                )
-
-                substitutions = {
-                    substitution.timetable_entry_id:
-                        substitution
-                    for substitution
-                    in substitution_queryset
-                }
-
-            # ==========================================================
-            # WEEKLY / DATE SCHEDULE
-            # ==========================================================
-
-            schedule = {
-                "MONDAY": [],
-                "TUESDAY": [],
-                "WEDNESDAY": [],
-                "THURSDAY": [],
-                "FRIDAY": [],
-                "SATURDAY": [],
-                "SUNDAY": [],
-            }
-
+            schedule = {str(day): [] for day in WEEK_DAYS}
             total_periods = 0
             substitution_count = 0
 
-            # ==========================================================
-            # BUILD RESPONSE
-            # ==========================================================
+            # --------------------------------------------------
+            # Entries: one term, ACTIVE timetable, student's class
+            # --------------------------------------------------
+
+            entries = TimetableEntry.objects.none()
+
+            if term is not None:
+
+                entries = TimetableEntry.objects.filter(
+                    timetable__school_id=student.school_id,
+                    timetable__term=term,
+                    timetable__status=Timetable.Status.ACTIVE,
+                    timetable__is_deleted=False,
+                    grade_id=student.grade_id,
+                    section_id=student.section_id,
+                    status=TimetableEntry.Status.ACTIVE,
+                ).filter(
+                    Q(timetable__branch_id=student.branch_id)
+                    | Q(timetable__branch__isnull=True)
+                ).select_related(
+                    "subject",
+                    "teacher",
+                    "period",
+                ).order_by(
+                    "day_of_week",
+                    "period__period_number",
+                )
+
+                if selected_date:
+                    entries = entries.filter(
+                        day_of_week=selected_date.strftime("%A").upper(),
+                    )
+
+            entries = list(entries)
+
+            # --------------------------------------------------
+            # Substitutions (only for a specific date)
+            # --------------------------------------------------
+
+            substitutions = {}
+
+            if selected_date and entries:
+
+                substitutions = {
+                    substitution.timetable_entry_id: substitution
+                    for substitution in TimetableSubstitution.objects.filter(
+                        timetable_entry_id__in=[entry.id for entry in entries],
+                        date=selected_date,
+                        status__in=[
+                            TimetableSubstitution.Status.SCHEDULED,
+                            TimetableSubstitution.Status.COMPLETED,
+                        ],
+                    ).select_related(
+                        "original_teacher",
+                        "substitute_teacher",
+                    )
+                }
+
+            # --------------------------------------------------
+            # Build schedule
+            # --------------------------------------------------
 
             for entry in entries:
 
-                substitution = substitutions.get(
-                    entry.id
-                )
-
+                substitution = substitutions.get(entry.id)
                 regular_teacher = entry.teacher
 
                 current_teacher = (
                     substitution.substitute_teacher
-                    if substitution
+                    if substitution and substitution.substitute_teacher
                     else regular_teacher
                 )
 
@@ -484,286 +460,72 @@ class TimetableAPIView(APIView):
 
                 total_periods += 1
 
-                schedule_entry = {
-
-                    "entry_id": str(
-                        entry.id
-                    ),
-
-                    # --------------------------------------------------
-                    # PERIOD
-                    # --------------------------------------------------
-
-                    "period": {
-                        "id": str(
-                            entry.period.id
+                schedule.setdefault(entry.day_of_week, []).append(
+                    {
+                        "entry_id": str(entry.id),
+                        "period": period_data(entry.period),
+                        "subject": id_name(entry.subject),
+                        "regular_teacher": teacher_data(regular_teacher),
+                        "teacher": teacher_data(current_teacher),
+                        "substitution": (
+                            {
+                                "id": str(substitution.id),
+                                "date": substitution.date,
+                                "status": substitution.status,
+                                "reason": substitution.reason,
+                                "original_teacher": id_name(substitution.original_teacher),
+                                "substitute_teacher": id_name(substitution.substitute_teacher),
+                            }
+                            if substitution
+                            else None
                         ),
-                        "period_number": (
-                            entry.period.period_number
-                        ),
-                        "start_time": getattr(
-                            entry.period,
-                            "start_time",
-                            None,
-                        ),
-                        "end_time": getattr(
-                            entry.period,
-                            "end_time",
-                            None,
-                        ),
-                    },
-
-                    # --------------------------------------------------
-                    # SUBJECT
-                    # --------------------------------------------------
-
-                    "subject": {
-                        "id": str(
-                            entry.subject.id
-                        ),
-                        "name": (
-                            entry.subject.name
-                        ),
-                    },
-
-                    # --------------------------------------------------
-                    # REGULAR TEACHER
-                    # --------------------------------------------------
-
-                    "regular_teacher": {
-                        "id": str(
-                            regular_teacher.id
-                        ),
-                        "employee_id": getattr(
-                            regular_teacher,
-                            "employee_id",
-                            None,
-                        ),
-                        "name": (
-                            regular_teacher.name
-                        ),
-                    },
-
-                    # --------------------------------------------------
-                    # CURRENT TEACHER
-                    # --------------------------------------------------
-
-                    "teacher": {
-                        "id": str(
-                            current_teacher.id
-                        ),
-                        "employee_id": getattr(
-                            current_teacher,
-                            "employee_id",
-                            None,
-                        ),
-                        "name": (
-                            current_teacher.name
-                        ),
-                    },
-
-                    # --------------------------------------------------
-                    # SUBSTITUTION
-                    # --------------------------------------------------
-
-                    "substitution": (
-                        {
-                            "id": str(
-                                substitution.id
-                            ),
-                            "date": (
-                                substitution.date
-                            ),
-                            "status": (
-                                substitution.status
-                            ),
-                            "reason": (
-                                substitution.reason
-                            ),
-
-                            "original_teacher": {
-                                "id": str(
-                                    substitution
-                                    .original_teacher
-                                    .id
-                                ),
-                                "name": (
-                                    substitution
-                                    .original_teacher
-                                    .name
-                                ),
-                            },
-
-                            "substitute_teacher": {
-                                "id": str(
-                                    substitution
-                                    .substitute_teacher
-                                    .id
-                                ),
-                                "name": (
-                                    substitution
-                                    .substitute_teacher
-                                    .name
-                                ),
-                            },
-                        }
-                        if substitution
-                        else None
-                    ),
-
-                    "has_substitution": (
-                        substitution is not None
-                    ),
-
-                    "notes": entry.notes,
-                }
-
-                schedule[
-                    entry.day_of_week
-                ].append(
-                    schedule_entry
+                        "has_substitution": substitution is not None,
+                        "notes": entry.notes,
+                    }
                 )
-
-            # ==========================================================
-            # STUDENT DATA
-            # ==========================================================
-
-            student_data = {
-                "id": str(
-                    student.id
-                ),
-                "name": student.name,
-                "admission_number": (
-                    student.admission_number
-                ),
-
-                "grade": {
-                    "id": str(
-                        student.grade.id
-                    ),
-                    "name": (
-                        student.grade.name
-                    ),
-                },
-
-                "section": {
-                    "id": str(
-                        student.section.id
-                    ),
-                    "name": (
-                        student.section.name
-                    ),
-                },
-            }
-
-            # ==========================================================
-            # TERM DATA
-            # ==========================================================
-
-            selected_term = term
-
-            if not selected_term:
-
-                first_entry = entries.first()
-
-                if first_entry:
-                    selected_term = (
-                        first_entry.timetable.term
-                    )
-
-            term_data = None
-
-            if selected_term:
-
-                term_data = {
-                    "id": str(
-                        selected_term.id
-                    ),
-                    "name": (
-                        selected_term.name
-                    ),
-                    "start_date": (
-                        selected_term.start_date
-                    ),
-                    "end_date": (
-                        selected_term.end_date
-                    ),
-                }
-
-            # ==========================================================
-            # RESPONSE LOG
-            # ==========================================================
 
             application_logger.info(
                 "student_timetable_completed",
-                extra={
-                    "requested_by": str(
-                        request.user.id
-                    ),
-                    "student_id": str(
-                        student.id
-                    ),
-                    "term_id": (
-                        str(term.id)
-                        if term
-                        else None
-                    ),
-                    "date": (
-                        str(selected_date)
-                        if selected_date
-                        else None
-                    ),
-                    "total_periods": (
-                        total_periods
-                    ),
-                    "substitution_count": (
-                        substitution_count
-                    ),
-                },
+                requested_by=str(request.user.id),
+                student_id=str(student.id),
+                term_id=str(term.id) if term else None,
+                date=str(selected_date) if selected_date else None,
+                total_periods=total_periods,
+                substitution_count=substitution_count,
             )
-
-            # ==========================================================
-            # RESPONSE
-            # ==========================================================
 
             return CustomResponse.successResponse(
                 description=(
                     "Student timetable fetched successfully."
+                    if term
+                    else "No active timetable term found for this student."
                 ),
                 data={
-                    "student": student_data,
-
-                    "term": term_data,
-
-                    "date": (
-                        selected_date
-                        if selected_date
-                        else None
-                    ),
-
-                    "total_periods": (
-                        total_periods
-                    ),
-
-                    "substitution_count": (
-                        substitution_count
-                    ),
-
+                    "student": {
+                        "id": str(student.id),
+                        "name": student.name,
+                        "admission_number": student.admission_number,
+                        "grade": id_name(student.grade),
+                        "section": id_name(student.section),
+                    },
+                    "term": term_data(term),
+                    "date": selected_date,
+                    "total_periods": total_periods,
+                    "substitution_count": substitution_count,
                     "schedule": schedule,
                 },
             )
+
         except Exception as exc:
 
             application_logger.exception(
                 "student_timetable_exception",
-                extra={
-                    "requested_by": str(
-                        request.user.id
-                    ),
-                    "error": str(exc),
-                },
+                requested_by=str(request.user.id),
+                student_id=student_id,
+                error=str(exc),
             )
 
             return CustomResponse.errorResponse(
-                description=str(exc)
+                description="Something went wrong while fetching the timetable.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
