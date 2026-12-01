@@ -6,7 +6,7 @@ from apps.vocabbee.views.vocabbee import StartPractice, SubmitPracticeAnswer, Sk
     DailyChallengeSubmitAPIView, DailyChallengeResultAPIView, DailyChallengeStatsAPIView, DailyChallengeHistoryAPIView, \
     GradesList, AddKid, HomeStats, TournamentListAPIView, TournamentJoinAPIView, TournamentStartAPIView, \
     TournamentSubmitAnswerAPIView, TournamentResultAPIView, TournamentLeaderboardAPIView, TournamentHistoryAPIView, \
-    TournamentAnswersAPIView
+    TournamentAnswersAPIView, SubjectLISTAPIView
 
 urlpatterns = [
     path("practice/start", StartPractice.as_view()),
@@ -16,7 +16,7 @@ urlpatterns = [
     path("practice/attempts", PracticeHistoryAPIView.as_view()),
     path("practice/stats", PracticeStats.as_view()),
 
-    path("subjects", SubjectListAPIView.as_view()),
+    path("subjects", SubjectLISTAPIView.as_view()),
 
     ####################################
     ## Daily Challenges

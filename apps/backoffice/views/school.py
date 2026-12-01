@@ -22,10 +22,11 @@ from apps.fee.models import FeeTemplate, StudentFeeAssignment, FeeConcession
 from apps.homework.models import AssignmentSubmission, Assignment, HomeworkSubmission, Homework
 from apps.school.models import School
 from apps.school.models.school import AcademicYear, Grade, Section, Student, StudentDocument, Staff, StaffDocument, \
-    Branch, Subject, SchoolDocumentType, SchoolDocument, SubjectGrade
+    Branch, Subject, SchoolDocumentType, SchoolDocument, SubjectGrade, SchoolBanner
 from apps.timetable.models import TimetableEntry, Timetable, TimetableSubstitution
 from apps.vocabbee.models import Grades
 from shared.enums.roles import RolesEnum
+from shared.helpers.family_zone import parse_uuid
 from shared.helpers.rbac import check_permission
 from shared.helpers.student import get_or_create_parent
 from shared.mixins import CustomResponse, CustomPageNumberPagination
@@ -6248,9 +6249,8 @@ class CreateSubjectAPIView(APIView):
 
 class SubjectListAPIView(APIView):
 
-    permission_classes = [IsAuthenticated, HasPermission]
+    permission_classes = [IsAuthenticated]
 
-    required_permission = "subject.view"
 
     def get(self, request):
 
@@ -8254,5 +8254,321 @@ class TeacherDashboardAPIView(APIView):
 
             return CustomResponse.errorResponse(
                 description="Unable to fetch teacher dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+
+
+def banner_data(banner):
+    return {
+        "id": str(banner.id),
+        "image": banner.image,
+        "branch": (
+            {"id": str(banner.branch.id), "name": banner.branch.name}
+            if banner.branch
+            else None
+        ),
+        "is_active": banner.is_active,
+        "created_at": banner.created_at,
+    }
+
+
+def parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
+def validate_image(value):
+    """Returns (clean_value, error_message_or_None)."""
+    value = str(value).strip() if value is not None else ""
+    if not value:
+        return None, "Image is required."
+    if len(value) > 500:
+        return None, "Image must be at most 500 characters."
+    return value, None
+
+
+def resolve_branch(school, branch_id):
+    """Returns (branch_or_None, error_message_or_None). Empty = whole school."""
+    if branch_id in (None, ""):
+        return None, None
+    branch_uuid = parse_uuid(branch_id)
+    if branch_uuid is None:
+        return None, "Invalid branch_id."
+    branch = Branch.objects.filter(id=branch_uuid, school=school).first()
+    if branch is None:
+        return None, "Branch not found."
+    return branch, None
+
+
+# ==========================================================
+# CREATE
+# POST banners/create
+# {
+#   "image": "https://.../banner.jpg",   required, <= 500
+#   "branch_id": "<uuid>",               optional (empty = whole school)
+#   "is_active": true                    optional, default true
+# }
+# ==========================================================
+
+class BannerCreateAPIView(APIView):
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "banner.create"
+
+    def post(self, request):
+
+        school = request.school
+        data = request.data
+
+        try:
+
+            image, error = validate_image(data.get("image"))
+            if error:
+                return CustomResponse.errorResponse(description=error)
+
+            branch, error = resolve_branch(school, data.get("branch_id"))
+            if error:
+                return CustomResponse.errorResponse(description=error)
+
+            banner = SchoolBanner.objects.create(
+                school=school,
+                branch=branch,
+                image=image,
+                is_active=parse_bool(data.get("is_active", True)),
+            )
+
+            application_logger.info(
+                "banner_created",
+                user_id=str(request.user.id),
+                school_id=str(school.id),
+                banner_id=str(banner.id),
+            )
+
+            return CustomResponse.successResponse(
+                data=banner_data(banner),
+                description="Banner created successfully.",
+                status=status.HTTP_201_CREATED,
+            )
+
+        except Exception as e:
+
+            application_logger.exception(
+                "banner_create_failed",
+                user_id=str(request.user.id),
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to create banner.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+# ==========================================================
+# LIST (admin: all banners of the school)
+# GET banners?is_active=true|false&branch_id=<uuid>&page=&page_size=
+# ==========================================================
+
+class BannerListAPIView(APIView):
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "banner.view"
+    pagination_class = CustomPageNumberPagination
+
+    def get(self, request):
+
+        school = request.school
+        params = request.query_params
+
+        try:
+
+            banners = SchoolBanner.objects.filter(
+                school=school,
+            ).select_related(
+                "branch",
+            )
+
+            is_active = params.get("is_active")
+            if is_active not in (None, ""):
+                banners = banners.filter(is_active=parse_bool(is_active))
+
+            branch_id = params.get("branch_id")
+            if branch_id:
+                branch_uuid = parse_uuid(branch_id)
+                if branch_uuid is None:
+                    return CustomResponse.errorResponse(description="Invalid branch_id.")
+                banners = banners.filter(branch_id=branch_uuid)
+
+            banners = banners.order_by("-created_at")
+
+            total = banners.count()
+
+            paginator = self.pagination_class()
+            page = paginator.paginate_queryset(banners, request, view=self)
+            if page is None:
+                page = banners
+
+            return CustomResponse.successResponse(
+                data=[banner_data(banner) for banner in page],
+                total=total,
+                description="Banners fetched successfully.",
+            )
+
+        except Exception as e:
+
+            application_logger.exception(
+                "banner_list_failed",
+                user_id=str(request.user.id),
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to fetch banners.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+# ==========================================================
+# UPDATE (partial: send only fields to change)
+# PUT banners/<banner_id>/update
+# { "image": "...", "branch_id": "<uuid>" | "" | null, "is_active": false }
+#   image cannot be emptied; branch_id "" or null = whole school
+# ==========================================================
+
+class BannerUpdateAPIView(APIView):
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "banner.update"
+
+    def put(self, request, banner_id):
+
+        school = request.school
+        data = request.data
+
+        try:
+
+            banner = SchoolBanner.objects.filter(
+                id=banner_id,
+                school=school,
+            ).select_related(
+                "branch",
+            ).first()
+
+            if banner is None:
+                return CustomResponse.errorResponse(
+                    description="Banner not found.",
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            updated_fields = []
+
+            if "image" in data:
+                image, error = validate_image(data.get("image"))
+                if error:
+                    return CustomResponse.errorResponse(description=error)
+                banner.image = image
+                updated_fields.append("image")
+
+            if "branch_id" in data:
+                branch, error = resolve_branch(school, data.get("branch_id"))
+                if error:
+                    return CustomResponse.errorResponse(description=error)
+                banner.branch = branch
+                updated_fields.append("branch")
+
+            if "is_active" in data:
+                banner.is_active = parse_bool(data.get("is_active"))
+                updated_fields.append("is_active")
+
+            if not updated_fields:
+                return CustomResponse.errorResponse(
+                    description="No fields to update."
+                )
+
+            banner.save(update_fields=updated_fields + ["updated_at", "updated_by"])
+
+            application_logger.info(
+                "banner_updated",
+                user_id=str(request.user.id),
+                school_id=str(school.id),
+                banner_id=str(banner.id),
+                updated_fields=updated_fields,
+            )
+
+            return CustomResponse.successResponse(
+                data=banner_data(banner),
+                description="Banner updated successfully.",
+            )
+
+        except Exception as e:
+
+            application_logger.exception(
+                "banner_update_failed",
+                user_id=str(request.user.id),
+                banner_id=str(banner_id),
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to update banner.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+# ==========================================================
+# DELETE (soft delete)
+# DELETE banners/<banner_id>/delete
+# ==========================================================
+
+class BannerDeleteAPIView(APIView):
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "banner.delete"
+
+    def delete(self, request, banner_id):
+
+        school = request.school
+
+        try:
+
+            banner = SchoolBanner.objects.filter(
+                id=banner_id,
+                school=school,
+            ).first()
+
+            if banner is None:
+                return CustomResponse.errorResponse(
+                    description="Banner not found.",
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            banner.soft_delete(request.user)
+
+            application_logger.info(
+                "banner_deleted",
+                user_id=str(request.user.id),
+                school_id=str(school.id),
+                banner_id=str(banner.id),
+            )
+
+            return CustomResponse.successResponse(
+                data={"id": str(banner.id)},
+                description="Banner deleted successfully.",
+            )
+
+        except Exception as e:
+
+            application_logger.exception(
+                "banner_delete_failed",
+                user_id=str(request.user.id),
+                banner_id=str(banner_id),
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to delete banner.",
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
