@@ -21,10 +21,10 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from apps.core.models import UserOTP, UserMaster, UserRoles, UserDeviceSession, Roles
 from django.db import transaction
 
-from apps.school.models.school import Student, StudentDocument
+from apps.school.models.school import Student, StudentDocument, SchoolBanner
 from shared.enums.roles import RolesEnum
 from shared.helpers import get_user_roles, get_user_permissions
-from shared.helpers.family_zone import get_family_zone_grade
+from shared.helpers.family_zone import get_family_zone_grade, get_kid
 from shared.helpers.school_schedule import get_school_schedule
 from shared.mixins import CustomResponse
 
@@ -1290,3 +1290,63 @@ class StudentProfileAPIView(APIView):
                 description="Something went wrong while updating student profile.",
             )
 
+
+
+class SchoolBannerListAPIView(APIView):
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+
+        student_id = request.query_params.get("student_id")
+
+        try:
+
+            if not student_id:
+                return CustomResponse.errorResponse(
+                    description="student_id is required.",
+                )
+
+            student = get_kid(student_id, request.user)
+
+            if student is None:
+                return CustomResponse.errorResponse(
+                    description="Student not found.",
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            banners = SchoolBanner.objects.filter(
+                Q(branch__isnull=True) | Q(branch_id=student.branch_id),
+                school_id=student.school_id,
+                is_active=True,
+            ).order_by(
+                "-created_at",
+            )
+
+            data = [
+                {
+                    "id": str(banner.id),
+                    "image": banner.image,
+                }
+                for banner in banners
+            ]
+
+            return CustomResponse.successResponse(
+                data=data,
+                total=len(data),
+                description="Banners fetched successfully.",
+            )
+
+        except Exception as e:
+
+            application_logger.exception(
+                "app_banner_list_failed",
+                user_id=str(request.user.id),
+                student_id=student_id,
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to fetch banners.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )

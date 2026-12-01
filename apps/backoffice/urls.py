@@ -83,7 +83,7 @@ from apps.backoffice.views.school import AcademicYearListAPIView, CreateAcademic
     CreateSchoolDocumentAPIView, SchoolDocumentListAPIView, UpdateSchoolDocumentAPIView, \
     CreateSchoolDocumentTypeAPIView, SchoolDocumentTypeListAPIView, UpdateSchoolDocumentTypeAPIView, \
     UpdateStudentAPIView, GradeSubjectAssignAPIView, BulkUploadStaffAPIView, DownloadStaffTemplateAPIView, \
-    TeacherDashboardAPIView
+    TeacherDashboardAPIView, BannerCreateAPIView, BannerListAPIView, BannerUpdateAPIView, BannerDeleteAPIView
 from apps.backoffice.views.superadmin import CreateSuperAdminAPIView, SuperAdminRequestOTPAPIView, \
     SuperAdminVerifyOTPAPIView, SchoolLeadUpdateAPIView, OrganizationListAPIView, CreateOrganizationAPIView, \
     UpdateOrganizationAPIView, SchoolListAPIView, CreateSchoolAPIView, UpdateSchoolAPIView, CreateBranchAPIView, \
@@ -911,6 +911,14 @@ urlpatterns = [
     path("messaging/profile", MyChatProfileAPIView.as_view(),),
 
     path("messaging/profile/save", SaveMyChatProfileAPIView.as_view(),),
+
+    path("banner/create", BannerCreateAPIView.as_view(),),
+
+    path("banner", BannerListAPIView.as_view(),),
+
+    path("banner/<uuid:banner_id>",BannerUpdateAPIView.as_view()),
+
+    path("banner/<uuid:banner_id>/delete", BannerDeleteAPIView.as_view(),),
 
 
 

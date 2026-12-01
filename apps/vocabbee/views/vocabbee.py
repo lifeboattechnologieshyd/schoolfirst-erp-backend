@@ -8,7 +8,7 @@ from rest_framework.views import APIView
 
 from apps.vocabbee.models import PracticeAttempts, PracticeAttemptAnswers, KidWordProgress, Words, \
     DailyChallengeAttempts, Kids, DailyChallengeAttemptAnswers, DailyChallengeWords, Grades, TournamentParticipants, \
-    TournamentAnswers, Tournaments, TournamentQuestions, TournamentGrades, WordAudios
+    TournamentAnswers, Tournaments, TournamentQuestions, TournamentGrades, WordAudios, Subjects
 from shared.helpers.family_zone import get_family_zone_grade, get_kid
 from shared.mixins import CustomResponse
 from shared.utils.vocabbee import get_practice_words
@@ -1729,3 +1729,62 @@ class TournamentAnswersAPIView(APIView):
             data=data,
             description="Answers fetched successfully."
         )
+
+class SubjectLISTAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        name = request.data.get("name", "").strip()
+        description = request.data.get("description")
+        icon = request.data.get("icon")
+        color_code = request.data.get("color_code", "#4F46E5")
+        display_order = request.data.get("display_order", 0)
+
+        if not name:
+            return CustomResponse().errorResponse(
+                description="Subject name is required."
+            )
+
+        if Subjects.objects.filter(
+            name__iexact=name,
+        ).exists():
+            return CustomResponse().errorResponse(
+                description="Subject already exists."
+            )
+
+        subject = Subjects.objects.create(
+            name=name,
+            description=description,
+            icon=icon,
+            color_code=color_code,
+            display_order=display_order
+        )
+
+        return CustomResponse().successResponse(
+            data={
+                "id": subject.id
+            },
+            description="Subject created successfully."
+        )
+
+    def get(self, request):
+
+        subjects = Subjects.objects.all().order_by(
+            "display_order",
+            "name"
+        )
+
+        data = []
+
+        for subject in subjects:
+            data.append({
+                "id": subject.id,
+                "name": subject.name,
+                "description": subject.description,
+                "icon": subject.icon,
+                "color_code": subject.color_code,
+                "display_order": subject.display_order,
+                "is_active": subject.is_active
+            })
+
+        return CustomResponse().successResponse(data=data)

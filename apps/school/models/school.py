@@ -1482,3 +1482,53 @@ class SchoolDocument(AuditModel):
     def __str__(self):
 
         return self.title
+
+
+
+class SchoolBanner(AuditModel):
+
+    objects = SoftDeleteManager()
+    all_objects = models.Manager()
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+
+    school = models.ForeignKey(
+        School,
+        on_delete=models.CASCADE,
+        related_name="banners",
+    )
+
+    # NULL = whole school; set = only parents of students in this branch
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="banners",
+    )
+
+    image = models.CharField(
+        max_length=500,
+    )
+
+    is_active = models.BooleanField(
+        default=True,
+    )
+
+    class Meta:
+        db_table = "school_banners"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["school", "is_active",],
+                name="school_banner_active_idx",
+            ),
+        ]
+
+
+
+

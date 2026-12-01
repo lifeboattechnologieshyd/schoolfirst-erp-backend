@@ -1,7 +1,7 @@
 from django.urls import path
 
 from apps.core.views.auth import LogoutAPIView, FileUploadView, ADMINSendOTPAPIView, ADMINVerifyOTPAPIView, \
-    VerifyOTPAPIView, SendOTPAPIView, StudentProfileAPIView
+    VerifyOTPAPIView, SendOTPAPIView, StudentProfileAPIView, SchoolBannerListAPIView
 
 urlpatterns = [
 
@@ -18,5 +18,7 @@ urlpatterns = [
     path("verify-otp",VerifyOTPAPIView.as_view(),name="verify-otp"),
 
     path("profile/<uuid:student_id>",StudentProfileAPIView.as_view(),name="student-profile"),
+
+    path("banner",SchoolBannerListAPIView.as_view(),name="school-banner"),
 
 ]
