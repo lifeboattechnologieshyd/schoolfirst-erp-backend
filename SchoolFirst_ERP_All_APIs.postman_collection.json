@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "d01f683b-62e2-4446-8278-ed8167f61b3b",
+    "_postman_id": "726ece74-d1de-4f2a-b241-ed5397b18ce4",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -16958,6 +16958,158 @@
             },
             "description": "View: TeacherDashboardAPIView (apps.backoffice.views.school)\nPermission: teacher_dashboard.view\nBody/query fields are read from the code; example values are placeholders."
           }
+        },
+        {
+          "name": "Banner Create [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/banner/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "banner",
+                "create"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"image\": \"https://example.com/file.png\",\n  \"branch_id\": \"{{branchId}}\",\n  \"is_active\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: BannerCreateAPIView (apps.backoffice.views.school)\nPermission: banner.create\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Banner List [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/banner",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "banner"
+              ],
+              "query": [
+                {
+                  "key": "is_active",
+                  "value": "false",
+                  "disabled": true
+                },
+                {
+                  "key": "branch_id",
+                  "value": "{{branchId}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: BannerListAPIView (apps.backoffice.views.school)\nPermission: banner.view\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Banner Update [PUT]",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/banner/:banner_id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "banner",
+                ":banner_id"
+              ],
+              "variable": [
+                {
+                  "key": "banner_id",
+                  "value": "{{bannerId}}"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"image\": \"https://example.com/file.png\",\n  \"branch_id\": \"{{branchId}}\",\n  \"is_active\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: BannerUpdateAPIView (apps.backoffice.views.school)\nPermission: banner.update\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Banner Delete [DELETE]",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/banner/:banner_id/delete",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "banner",
+                ":banner_id",
+                "delete"
+              ],
+              "variable": [
+                {
+                  "key": "banner_id",
+                  "value": "{{bannerId}}"
+                }
+              ]
+            },
+            "description": "View: BannerDeleteAPIView (apps.backoffice.views.school)\nPermission: banner.delete\nBody/query fields are read from the code; example values are placeholders."
+          }
         }
       ]
     },
@@ -21606,6 +21758,11 @@
     },
     {
       "key": "clientMessageId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "bannerId",
       "value": "",
       "type": "string"
     },
