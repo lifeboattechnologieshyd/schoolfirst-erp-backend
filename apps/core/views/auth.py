@@ -1318,7 +1318,7 @@ class SchoolBannerListAPIView(APIView):
 
         banners = SchoolBanner.objects.filter(
             # Q(branch__isnull=True) | Q(branch_id=student.branch_id),
-            school_id=school,
+            school_id=school,is_active=True
         ).order_by(
             "-created_at",
         )
