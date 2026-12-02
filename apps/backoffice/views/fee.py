@@ -4011,6 +4011,131 @@ def apply_payments_to_schedule(installments, covered_amount):
     return result, next_due_date
 
 
+PENDING_FEE_STATUSES = [
+    StudentFee.Status.PENDING,
+    StudentFee.Status.PARTIAL,
+    StudentFee.Status.OVERDUE,
+]
+
+
+def build_installment_schedules(fees):
+    """
+    For the fees on this page, returns:
+        {(fee_template_id, fee_type_id): {"plan": {...}, "installments": [...]}}
+    using ONE query for plans and ONE for installment items.
+    Templates linked to 0 or 2+ active plans get no schedule.
+    """
+
+    template_ids = {fee.fee_template_id for fee in fees if fee.fee_template_id}
+
+    if not template_ids:
+        return {}
+
+    # template -> active plans
+    plans_by_template = {}
+
+    for mapping in FeeTemplateCollectionPlan.objects.select_related(
+        "collection_plan",
+    ).filter(
+        fee_template_id__in=template_ids,
+        collection_plan__is_active=True,
+        collection_plan__is_deleted=False,
+    ):
+        plans_by_template.setdefault(mapping.fee_template_id, []).append(
+            mapping.collection_plan
+        )
+
+    single_plan_by_template = {
+        template_id: plans[0]
+        for template_id, plans in plans_by_template.items()
+        if len(plans) == 1
+    }
+
+    if not single_plan_by_template:
+        return {}
+
+    items = FeeInstallmentItem.objects.select_related(
+        "installment",
+        "fee_template_item",
+    ).filter(
+        installment__collection_plan_id__in=[
+            plan.id for plan in single_plan_by_template.values()
+        ],
+        installment__is_deleted=False,
+        fee_template_item__fee_template_id__in=single_plan_by_template.keys(),
+        fee_template_item__is_deleted=False,
+    ).order_by(
+        "installment__order",
+        "installment__due_date",
+    )
+
+    schedules = {}
+
+    for item in items:
+
+        template_id = item.fee_template_item.fee_template_id
+        plan = single_plan_by_template.get(template_id)
+
+        # only installments of THIS template's plan
+        if plan is None or item.installment.collection_plan_id != plan.id:
+            continue
+
+        key = (template_id, item.fee_template_item.fee_type_id)
+
+        schedule = schedules.setdefault(
+            key,
+            {
+                "plan": {
+                    "id": str(plan.id),
+                    "name": plan.name,
+                    "plan_type": plan.plan_type,
+                },
+                "installments": [],
+            },
+        )
+
+        schedule["installments"].append(
+            {
+                "id": str(item.installment.id),
+                "name": item.installment.name,
+                "due_date": item.installment.due_date,
+                "amount": item.amount,
+            }
+        )
+
+    return schedules
+
+
+def apply_payments_to_schedule(installments, covered_amount):
+    """
+    Marks each installment PAID / PARTIAL / PENDING using the running total,
+    and returns (installments_with_status, next_due_date).
+    """
+
+    running_total = Decimal("0.00")
+    next_due_date = None
+    result = []
+
+    for installment in installments:
+
+        start = running_total
+        running_total += installment["amount"]
+
+        if covered_amount >= running_total:
+            installment_status = "PAID"
+        elif covered_amount > start:
+            installment_status = "PARTIAL"
+        else:
+            installment_status = "PENDING"
+
+        if installment_status != "PAID" and next_due_date is None:
+            next_due_date = installment["due_date"]
+
+        result.append({**installment, "status": installment_status})
+
+    return result, next_due_date
+
+
 class StudentFeeListAPIView(APIView):
 
     permission_classes = [
@@ -4136,6 +4261,49 @@ class StudentFeeListAPIView(APIView):
             )
 
             total_count = queryset.count()
+
+            # -------------------------------------------------
+            # Totals for ALL filtered fees (not just this page)
+            # e.g. ?student_id=... -> that student's total fee
+            #      and total pending amount
+            # -------------------------------------------------
+
+            money = DecimalField(max_digits=12, decimal_places=2)
+            zero = Value(Decimal("0.00"), output_field=money)
+
+            balance_expression = ExpressionWrapper(
+                F("total_amount")
+                - F("concession_amount")
+                + F("late_fee")
+                - F("paid_amount"),
+                output_field=money,
+            )
+
+            totals = queryset.order_by().aggregate(
+                total_fee=Coalesce(Sum("total_amount"), zero),
+                total_concession=Coalesce(Sum("concession_amount"), zero),
+                total_late_fee=Coalesce(Sum("late_fee"), zero),
+                total_paid=Coalesce(Sum("paid_amount"), zero),
+                total_pending=Coalesce(
+                    Sum(balance_expression, filter=Q(status__in=PENDING_FEE_STATUSES)),
+                    zero,
+                ),
+                pending_fee_count=Count("id", filter=Q(status__in=PENDING_FEE_STATUSES)),
+            )
+
+            summary = {
+                "total_fee": totals["total_fee"],
+                "total_concession": totals["total_concession"],
+                "total_late_fee": totals["total_late_fee"],
+                "net_payable": (
+                    totals["total_fee"]
+                    - totals["total_concession"]
+                    + totals["total_late_fee"]
+                ),
+                "total_paid": totals["total_paid"],
+                "total_pending": totals["total_pending"],
+                "pending_fee_count": totals["pending_fee_count"],
+            }
 
             # -------------------------------------------------
             # Pagination (page past the end -> empty list)
@@ -4308,6 +4476,7 @@ class StudentFeeListAPIView(APIView):
             return CustomResponse.successResponse(
                 data=data,
                 total=total_count,
+                summary=summary,
                 description="Student fees fetched successfully.",
             )
 
@@ -4324,6 +4493,7 @@ class StudentFeeListAPIView(APIView):
                 description="Unable to fetch student fees.",
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
 
 class StudentFeeDetailAPIView(APIView):
 
