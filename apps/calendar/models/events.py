@@ -65,6 +65,11 @@ class CalendarEvent(AuditModel):
 
     event_date = models.DateField()
 
+    end_date = models.DateField(
+        null=True,
+        blank=True,
+    )
+
     start_time = models.TimeField(
         null=True,
         blank=True,
@@ -150,6 +155,15 @@ class CalendarEvent(AuditModel):
                     "status",
                 ],
                 name="calendar_event_status_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                        models.Q(end_date__isnull=True)
+                        | models.Q(end_date__gte=models.F("event_date"))
+                ),
+                name="calendar_event_end_after_start",
             ),
         ]
 

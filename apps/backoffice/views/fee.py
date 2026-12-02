@@ -1,10 +1,12 @@
 import uuid
 from decimal import Decimal
 
-from django.db.models import Q, Sum, OuterRef, Exists
+from django.db.models import Q, Sum, OuterRef, Exists, Count, F, ExpressionWrapper, DecimalField, Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 from rest_framework import status
+from rest_framework.exceptions import NotFound
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -3891,432 +3893,531 @@ class StudentFeeAssignmentListAPIView(APIView):
             total=queryset.count(),
         )
 
+
+
+
+
+
+PENDING_FEE_STATUSES = [
+    StudentFee.Status.PENDING,
+    StudentFee.Status.PARTIAL,
+    StudentFee.Status.OVERDUE,
+]
+
+
+def build_installment_schedules(fees):
+    """
+    For the fees on this page, returns:
+        {(fee_template_id, fee_type_id): {"plan": {...}, "installments": [...]}}
+    using ONE query for plans and ONE for installment items.
+    Templates linked to 0 or 2+ active plans get no schedule.
+    """
+
+    template_ids = {fee.fee_template_id for fee in fees if fee.fee_template_id}
+
+    if not template_ids:
+        return {}
+
+    # template -> active plans
+    plans_by_template = {}
+
+    for mapping in FeeTemplateCollectionPlan.objects.select_related(
+        "collection_plan",
+    ).filter(
+        fee_template_id__in=template_ids,
+        collection_plan__is_active=True,
+        collection_plan__is_deleted=False,
+    ):
+        plans_by_template.setdefault(mapping.fee_template_id, []).append(
+            mapping.collection_plan
+        )
+
+    single_plan_by_template = {
+        template_id: plans[0]
+        for template_id, plans in plans_by_template.items()
+        if len(plans) == 1
+    }
+
+    if not single_plan_by_template:
+        return {}
+
+    items = FeeInstallmentItem.objects.select_related(
+        "installment",
+        "fee_template_item",
+    ).filter(
+        installment__collection_plan_id__in=[
+            plan.id for plan in single_plan_by_template.values()
+        ],
+        installment__is_deleted=False,
+        fee_template_item__fee_template_id__in=single_plan_by_template.keys(),
+        fee_template_item__is_deleted=False,
+    ).order_by(
+        "installment__order",
+        "installment__due_date",
+    )
+
+    schedules = {}
+
+    for item in items:
+
+        template_id = item.fee_template_item.fee_template_id
+        plan = single_plan_by_template.get(template_id)
+
+        # only installments of THIS template's plan
+        if plan is None or item.installment.collection_plan_id != plan.id:
+            continue
+
+        key = (template_id, item.fee_template_item.fee_type_id)
+
+        schedule = schedules.setdefault(
+            key,
+            {
+                "plan": {
+                    "id": str(plan.id),
+                    "name": plan.name,
+                    "plan_type": plan.plan_type,
+                },
+                "installments": [],
+            },
+        )
+
+        schedule["installments"].append(
+            {
+                "id": str(item.installment.id),
+                "name": item.installment.name,
+                "due_date": item.installment.due_date,
+                "amount": item.amount,
+            }
+        )
+
+    return schedules
+
+
+def apply_payments_to_schedule(installments, covered_amount):
+    """
+    Marks each installment PAID / PARTIAL / PENDING using the running total,
+    and returns (installments_with_status, next_due_date).
+    """
+
+    running_total = Decimal("0.00")
+    next_due_date = None
+    result = []
+
+    for installment in installments:
+
+        start = running_total
+        running_total += installment["amount"]
+
+        if covered_amount >= running_total:
+            installment_status = "PAID"
+        elif covered_amount > start:
+            installment_status = "PARTIAL"
+        else:
+            installment_status = "PENDING"
+
+        if installment_status != "PAID" and next_due_date is None:
+            next_due_date = installment["due_date"]
+
+        result.append({**installment, "status": installment_status})
+
+    return result, next_due_date
+
+
 class StudentFeeListAPIView(APIView):
 
-    permission_classes = [IsAuthenticated,HasPermission,]
+    permission_classes = [
+        IsAuthenticated,
+        HasPermission,
+    ]
 
     required_permission = "student_fee.view"
 
     pagination_class = CustomPageNumberPagination
 
     def get(self, request):
+
+        school = request.school
+        params = request.query_params
+
+        student_id = params.get("student_id")
+        fee_status = params.get("status")
+        grade_id = params.get("grade_id")
+        fee_template_id = params.get("fee_template_id")
+        fee_type_id = params.get("fee_type_id")
+        search = (params.get("search") or "").strip()
+
+        application_logger.info(
+            "student_fee_list_requested",
+            requested_by=str(request.user.id),
+            school_id=str(school.id) if school else None,
+            student_id=student_id,
+            status=fee_status,
+            grade_id=grade_id,
+            fee_template_id=fee_template_id,
+            fee_type_id=fee_type_id,
+            search=search,
+        )
+
         try:
 
-            school = request.school
-
-            application_logger.info(
-                "student_fee_list_requested",
-                extra={
-                    "school_id": str(school.id) if school else None,
-                    "requested_by": str(request.user.id),
-                },
-            )
-
             if not school:
-                application_logger.warning(
-                    "student_fee_list_school_missing",
-                    extra={
-                        "requested_by": str(request.user.id),
-                    },
-                )
-
                 return CustomResponse.errorResponse(
-                    description="School is required."
+                    description="School is required.",
                 )
 
-            try:
-                # -------------------------------------------------
-                # Query Parameters
-                # -------------------------------------------------
+            # -------------------------------------------------
+            # Validate UUID filters (bad value -> 400, not 500)
+            # -------------------------------------------------
 
-                student_id = request.query_params.get(
-                    "student_id"
-                )
+            uuid_filters = {
+                "student_id": student_id,
+                "grade_id": grade_id,
+                "fee_template_id": fee_template_id,
+                "fee_type_id": fee_type_id,
+            }
 
-                status = request.query_params.get(
-                    "status"
-                )
+            parsed = {}
 
-                grade_id = request.query_params.get(
-                    "grade_id"
-                )
-
-                fee_template_id = request.query_params.get(
-                    "fee_template_id"
-                )
-
-                fee_type_id = request.query_params.get(
-                    "fee_type_id"
-                )
-
-                search = request.query_params.get(
-                    "search",
-                    "",
-                ).strip()
-
-                application_logger.info(
-                    "Fetching student fees",
-                    school_id=str(school.id) if school else None,
-                    student_id=student_id,
-                    status=status,
-                    grade_id=grade_id,
-                    fee_template_id=fee_template_id,
-                    fee_type_id=fee_type_id,
-                    search=search,
-                )
-
-                # -------------------------------------------------
-                # Base Query
-                # -------------------------------------------------
-
-                queryset = (
-                    StudentFee.objects
-                    .select_related(
-                        "student",
-                        "fee_template",
-                        "fee_template__academic_year",
-                        "fee_template__grade",
-                        "fee_type",
-                        "concession",
-                    )
-                    .prefetch_related(
-                        "payments",
-                    )
-                    .filter(
-                        school=school,
-                    )
-                )
-
-                # -------------------------------------------------
-                # Filters
-                # -------------------------------------------------
-
-                if student_id:
-                    queryset = queryset.filter(
-                        student_id=student_id,
-                    )
-
-                if status:
-                    valid_statuses = [
-                        choice[0]
-                        for choice in StudentFee.Status.choices
-                    ]
-
-                    if status not in valid_statuses:
+            for name, value in uuid_filters.items():
+                if value:
+                    parsed[name] = parse_uuid(value)
+                    if parsed[name] is None:
                         return CustomResponse.errorResponse(
-                            description=(
-                                f"Invalid status. "
-                                f"Allowed values: "
-                                f"{', '.join(valid_statuses)}."
-                            )
+                            description=f"Invalid {name}.",
                         )
 
-                    queryset = queryset.filter(
-                        status=status,
-                    )
-
-                if grade_id:
-                    queryset = queryset.filter(
-                        fee_template__grade_id=grade_id,
-                    )
-
-                if fee_template_id:
-                    queryset = queryset.filter(
-                        fee_template_id=fee_template_id,
-                    )
-
-                if fee_type_id:
-                    queryset = queryset.filter(
-                        fee_type_id=fee_type_id,
-                    )
-
-                # -------------------------------------------------
-                # Search
-                # -------------------------------------------------
-
-                if search:
-                    queryset = queryset.filter(
-                        Q(
-                            student__name__icontains=search
-                        )
-                        |
-                        Q(
-                            student__admission_number__icontains=search
-                        )
-                        |
-                        Q(
-                            fee_type__name__icontains=search
-                        )
-                        |
-                        Q(
-                            fee_template__name__icontains=search
-                        )
-                    )
-
-                # -------------------------------------------------
-                # Ordering
-                # -------------------------------------------------
-
-                queryset = queryset.order_by(
-                    "due_date",
-                    "student__name",
-                )
-
-                # -------------------------------------------------
-                # Total
-                # -------------------------------------------------
-
-                total_count = queryset.count()
-
-                # -------------------------------------------------
-                # Pagination
-                # -------------------------------------------------
-
-                paginator = self.pagination_class()
-
-                page = paginator.paginate_queryset(
-                    queryset,
-                    request,
-                )
-
-                # -------------------------------------------------
-                # Response
-                # -------------------------------------------------
-
-
-
-                data = []
-
-                for fee in page:
-
-                    # ---------------------------------------------
-                    # Concession
-                    # ---------------------------------------------
-
-                    concession_data = None
-                    fee.fee_template = None
-
-                    if fee.concession:
-
-                        concession_data = {
-                            "id": str(
-                                fee.concession.id
-                            ),
-                            "name": fee.concession.name,
-                            "type": (
-                                fee.concession.concession_type
-                            ),
-                            "value": fee.concession.value,
-                        }
-
-                    # ---------------------------------------------
-                    # Payments
-                    # ---------------------------------------------
-
-                    payments_data = []
-
-                    for payment in fee.payments.all():
-
-                        payments_data.append(
-                            {
-                                "id": str(payment.id),
-                                "receipt_number": (
-                                    payment.receipt_number
-                                ),
-                                "amount": payment.amount,
-                                "payment_mode": (
-                                    payment.payment_mode
-                                ),
-                                "payment_date": (
-                                    payment.payment_date
-                                ),
-                                "transaction_id": (
-                                    payment.transaction_id
-                                ),
-                                "gateway_name": (
-                                    payment.gateway_name
-                                ),
-                                "remarks": payment.remarks,
-                                "collected_by": (
-                                    str(
-                                        payment.collected_by_id
-                                    )
-                                    if payment.collected_by_id
-                                    else None
-                                ),
-                                "is_cancelled": (
-                                    payment.is_cancelled
-                                ),
-                            }
-                        )
-
-                    # ---------------------------------------------
-                    # Balance
-                    # ---------------------------------------------
-
-                    balance = (
-                        fee.total_amount
-                        - fee.concession_amount
-                        + fee.late_fee
-                        - fee.paid_amount
-                    )
-
-                    # ---------------------------------------------
-                    # Final Response
-                    # ---------------------------------------------
-
-                    data.append(
-                        {
-                            # =============================
-                            # Student
-                            # =============================
-
-                            "student": {
-                                "id": str(
-                                    fee.student.id
-                                ),
-                                "name": fee.student.name,
-                                "admission_number": (
-                                    fee.student.admission_number
-                                ),
-                                "grade_name": (
-                                    fee.fee_template.grade.name
-                                    if fee.fee_template and fee.fee_template.grade
-                                    else None
-                                ),
-                                "section_name": (
-                                    fee.student.section.name
-                                    if fee.student.section
-                                    else None
-                                ),
-                            },
-
-                            # =============================
-                            # Fee Template
-                            # =============================
-
-                            "fee_template": {
-                                        "id": (
-                                            str(fee.fee_template.id)
-                                            if fee.fee_template
-                                            else None
-                                        ),
-                                        "name": (
-                                            fee.fee_template.name
-                                            if fee.fee_template
-                                            else None
-                                        ),
-                                        "academic_year_id": (
-                                            str(fee.fee_template.academic_year_id)
-                                            if fee.fee_template and fee.fee_template.academic_year_id
-                                            else None
-                                        ),
-                                        "grade_id": (
-                                            str(fee.fee_template.grade_id)
-                                            if fee.fee_template and fee.fee_template.grade_id
-                                            else None
-                                        ),
-                                        "is_active": (
-                                            fee.fee_template.is_active
-                                            if fee.fee_template
-                                            else None
-                                        ),
-                                    },
-
-                            # =============================
-                            # Fee Type
-                            # =============================
-
-                            "fee_type": {
-                                "id": str(
-                                    fee.fee_type.id
-                                ),
-                                "name": fee.fee_type.name,
-                                "is_optional": (
-                                    fee.fee_type.is_optional
-                                ),
-                                "note": fee.fee_type.note,
-                                "refund_type": (
-                                    fee.fee_type.refund_type
-                                ),
-                            },
-
-                            # =============================
-                            # Student Fee
-                            # =============================
-
-                            "student_fee": {
-                                "id": str(fee.id),
-                                "due_date": fee.due_date,
-                                "total_amount": (
-                                    fee.total_amount
-                                ),
-                                "concession_amount": (
-                                    fee.concession_amount
-                                ),
-                                "late_fee": fee.late_fee,
-                                "paid_amount": (
-                                    fee.paid_amount
-                                ),
-                                "balance": balance,
-                                "status": fee.status,
-                                "remarks": fee.remarks,
-                            },
-
-                            # =============================
-                            # Concession
-                            # =============================
-
-                            "concession": concession_data,
-
-                            # =============================
-                            # Payments
-                            # =============================
-
-                            "payments": payments_data,
-                        }
-                    )
-
-                application_logger.info(
-                    "student_fee_list_completed",
-                    extra={
-                        "school_id": str(school.id),
-                        "requested_by": str(request.user.id),
-                        "total_count": total_count,
-                        "returned_count": len(data),
-                        "student_id": student_id,
-                        "status": status,
-                        "grade_id": grade_id,
-                        "fee_template_id": fee_template_id,
-                        "fee_type_id": fee_type_id,
-                        "search": search,
-                    },
-                )
-
-                return CustomResponse.successResponse(
-                    data=data,
-                    total=total_count,
+            if fee_status and fee_status not in StudentFee.Status.values:
+                return CustomResponse.errorResponse(
                     description=(
-                        "Student fees fetched successfully."
+                        "Invalid status. Allowed values: "
+                        + ", ".join(StudentFee.Status.values)
+                        + "."
                     ),
                 )
 
-            except Exception as e:
+            # -------------------------------------------------
+            # Base query
+            # -------------------------------------------------
 
-                application_logger.exception(
-                    "student_fee_list_failed",
-                    extra={
-                        "school_id": str(school.id),
-                        "requested_by": str(request.user.id),
-                        "error": str(e),
-                    },
+            queryset = StudentFee.objects.select_related(
+                "student",
+                "student__section",
+                "fee_template",
+                "fee_template__academic_year",
+                "fee_template__grade",
+                "fee_type",
+                "concession",
+            ).prefetch_related(
+                "payments",
+            ).filter(
+                school=school,
+            )
+
+            # -------------------------------------------------
+            # Filters
+            # -------------------------------------------------
+
+            if parsed.get("student_id"):
+                queryset = queryset.filter(student_id=parsed["student_id"])
+
+            if fee_status:
+                queryset = queryset.filter(status=fee_status)
+
+            if parsed.get("grade_id"):
+                queryset = queryset.filter(fee_template__grade_id=parsed["grade_id"])
+
+            if parsed.get("fee_template_id"):
+                queryset = queryset.filter(fee_template_id=parsed["fee_template_id"])
+
+            if parsed.get("fee_type_id"):
+                queryset = queryset.filter(fee_type_id=parsed["fee_type_id"])
+
+            if search:
+                queryset = queryset.filter(
+                    Q(student__name__icontains=search)
+                    | Q(student__admission_number__icontains=search)
+                    | Q(fee_type__name__icontains=search)
+                    | Q(fee_template__name__icontains=search)
                 )
 
-                return CustomResponse.errorResponse(
-                    description="Internal server error."
+            queryset = queryset.order_by(
+                "due_date",
+                "student__name",
+                "fee_type__name",
+                "id",
+            )
+
+            total_count = queryset.count()
+
+            # -------------------------------------------------
+            # Totals for ALL filtered fees (not just this page)
+            # e.g. ?student_id=... -> that student's total fee
+            #      and total pending amount
+            # -------------------------------------------------
+
+            money = DecimalField(max_digits=12, decimal_places=2)
+            zero = Value(Decimal("0.00"), output_field=money)
+
+            balance_expression = ExpressionWrapper(
+                F("total_amount")
+                - F("concession_amount")
+                + F("late_fee")
+                - F("paid_amount"),
+                output_field=money,
+            )
+
+            totals = queryset.order_by().aggregate(
+                total_fee=Coalesce(Sum("total_amount"), zero),
+                total_concession=Coalesce(Sum("concession_amount"), zero),
+                total_late_fee=Coalesce(Sum("late_fee"), zero),
+                total_paid=Coalesce(Sum("paid_amount"), zero),
+                total_pending=Coalesce(
+                    Sum(balance_expression, filter=Q(status__in=PENDING_FEE_STATUSES)),
+                    zero,
+                ),
+                pending_fee_count=Count("id", filter=Q(status__in=PENDING_FEE_STATUSES)),
+            )
+
+            summary = {
+                "total_fee": totals["total_fee"],
+                "total_concession": totals["total_concession"],
+                "total_late_fee": totals["total_late_fee"],
+                "net_payable": (
+                    totals["total_fee"]
+                    - totals["total_concession"]
+                    + totals["total_late_fee"]
+                ),
+                "total_paid": totals["total_paid"],
+                "total_pending": totals["total_pending"],
+                "pending_fee_count": totals["pending_fee_count"],
+            }
+
+            # -------------------------------------------------
+            # Pagination (page past the end -> empty list)
+            # -------------------------------------------------
+
+            paginator = self.pagination_class()
+
+            try:
+                page = paginator.paginate_queryset(
+                    queryset,
+                    request,
+                    view=self,
                 )
+            except NotFound:
+                page = []
+
+            page = list(page or [])
+
+            # -------------------------------------------------
+            # Installment schedules for this page (2 queries)
+            # -------------------------------------------------
+
+            schedules = build_installment_schedules(page)
+
+            # -------------------------------------------------
+            # Student-wise totals for the students on this page
+            # (ALL of each student's fees in this school, 1 query)
+            # -------------------------------------------------
+
+            student_totals = {
+                row["student_id"]: {
+                    "total_fee": row["total_fee"],
+                    "total_paid": row["total_paid"],
+                    "total_pending": row["total_pending"],
+                    "pending_fee_count": row["pending_fee_count"],
+                }
+                for row in (
+                    StudentFee.objects
+                    .filter(
+                        school=school,
+                        student_id__in={fee.student_id for fee in page},
+                    )
+                    .values("student_id")
+                    .annotate(
+                        total_fee=Coalesce(Sum("total_amount"), zero),
+                        total_paid=Coalesce(Sum("paid_amount"), zero),
+                        total_pending=Coalesce(
+                            Sum(balance_expression, filter=Q(status__in=PENDING_FEE_STATUSES)),
+                            zero,
+                        ),
+                        pending_fee_count=Count("id", filter=Q(status__in=PENDING_FEE_STATUSES)),
+                    )
+                    .order_by()
+                )
+            }
+
+            # -------------------------------------------------
+            # Response
+            # -------------------------------------------------
+
+            data = []
+
+            for fee in page:
+
+                template = fee.fee_template
+
+                balance = (
+                    fee.total_amount
+                    - fee.concession_amount
+                    + fee.late_fee
+                    - fee.paid_amount
+                )
+
+                # Due date: saved value, else next unpaid installment
+                schedule = schedules.get((fee.fee_template_id, fee.fee_type_id))
+                installments = []
+                next_due_date = None
+
+                if schedule:
+                    installments, next_due_date = apply_payments_to_schedule(
+                        schedule["installments"],
+                        fee.paid_amount + fee.concession_amount,
+                    )
+
+                due_date = fee.due_date or next_due_date
+
+                is_overdue = bool(
+                    due_date
+                    and balance > 0
+                    and due_date < timezone.localdate()
+                )
+
+                data.append(
+                    {
+                        "student": {
+                            "id": str(fee.student.id),
+                            "name": fee.student.name,
+                            "admission_number": fee.student.admission_number,
+                            "grade_name": (
+                                template.grade.name
+                                if template and template.grade
+                                else None
+                            ),
+                            "section_name": (
+                                fee.student.section.name
+                                if fee.student.section
+                                else None
+                            ),
+                            # this student's totals across ALL their fees
+                            "total_fee": student_totals.get(fee.student_id, {}).get("total_fee", Decimal("0.00")),
+                            "total_paid": student_totals.get(fee.student_id, {}).get("total_paid", Decimal("0.00")),
+                            "total_pending": student_totals.get(fee.student_id, {}).get("total_pending", Decimal("0.00")),
+                            "pending_fee_count": student_totals.get(fee.student_id, {}).get("pending_fee_count", 0),
+                        },
+
+                        "fee_template": (
+                            {
+                                "id": str(template.id),
+                                "name": template.name,
+                                "academic_year_id": (
+                                    str(template.academic_year_id)
+                                    if template.academic_year_id
+                                    else None
+                                ),
+                                "academic_year_name": (
+                                    template.academic_year.name
+                                    if template.academic_year
+                                    else None
+                                ),
+                                "grade_id": (
+                                    str(template.grade_id)
+                                    if template.grade_id
+                                    else None
+                                ),
+                                "is_active": template.is_active,
+                            }
+                            if template
+                            else None
+                        ),
+
+                        "fee_type": {
+                            "id": str(fee.fee_type.id),
+                            "name": fee.fee_type.name,
+                            "is_optional": fee.fee_type.is_optional,
+                            "note": fee.fee_type.note,
+                            "refund_type": fee.fee_type.refund_type,
+                        },
+
+                        "student_fee": {
+                            "id": str(fee.id),
+                            "due_date": due_date,
+                            "is_overdue": is_overdue,
+                            "total_amount": fee.total_amount,
+                            "concession_amount": fee.concession_amount,
+                            "late_fee": fee.late_fee,
+                            "paid_amount": fee.paid_amount,
+                            "balance": balance,
+                            "status": fee.status,
+                            "remarks": fee.remarks,
+                        },
+
+                        "collection_plan": schedule["plan"] if schedule else None,
+
+                        "installments": installments,
+
+                        "concession": (
+                            {
+                                "id": str(fee.concession.id),
+                                "name": fee.concession.name,
+                                "type": fee.concession.concession_type,
+                                "value": fee.concession.value,
+                            }
+                            if fee.concession
+                            else None
+                        ),
+
+                        "payments": [
+                            {
+                                "id": str(payment.id),
+                                "receipt_number": payment.receipt_number,
+                                "amount": payment.amount,
+                                "payment_mode": payment.payment_mode,
+                                "payment_date": payment.payment_date,
+                                "transaction_id": payment.transaction_id,
+                                "gateway_name": payment.gateway_name,
+                                "remarks": payment.remarks,
+                                "collected_by": (
+                                    str(payment.collected_by_id)
+                                    if payment.collected_by_id
+                                    else None
+                                ),
+                                "is_cancelled": payment.is_cancelled,
+                            }
+                            for payment in fee.payments.all()
+                        ],
+                    }
+                )
+
+            application_logger.info(
+                "student_fee_list_completed",
+                requested_by=str(request.user.id),
+                school_id=str(school.id),
+                total_count=total_count,
+                returned_count=len(data),
+            )
+
+            return CustomResponse.successResponse(
+                data=data,
+                total=total_count,
+                summary=summary,
+                description="Student fees fetched successfully.",
+            )
+
         except Exception as e:
-            return CustomResponse.errorResponse(description="unable to fetch student fees.")
+
+            application_logger.exception(
+                "student_fee_list_failed",
+                requested_by=str(request.user.id),
+                school_id=str(school.id) if school else None,
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to fetch student fees.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
 
 
 

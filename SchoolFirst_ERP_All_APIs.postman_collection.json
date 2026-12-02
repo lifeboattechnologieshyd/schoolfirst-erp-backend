@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "726ece74-d1de-4f2a-b241-ed5397b18ce4",
+    "_postman_id": "a680214e-f046-415c-a355-58ca91652d2d",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -397,20 +397,13 @@
               }
             ],
             "url": {
-              "raw": "{{baseUrl}}/user/banner?student_id={{kidId}}",
+              "raw": "{{baseUrl}}/user/banner",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "user",
                 "banner"
-              ],
-              "query": [
-                {
-                  "key": "student_id",
-                  "value": "{{kidId}}",
-                  "disabled": false
-                }
               ]
             },
             "auth": {
@@ -423,7 +416,7 @@
                 }
               ]
             },
-            "description": "View: SchoolBannerListAPIView (apps.core.views.auth)\nApp API: uses {{parentToken}}.\nRequired query params: student_id\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: SchoolBannerListAPIView (apps.core.views.auth)\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -7366,6 +7359,16 @@
                   "disabled": true
                 },
                 {
+                  "key": "trend_start_date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                },
+                {
+                  "key": "trend_end_date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                },
+                {
                   "key": "student_id",
                   "value": "{{kidId}}",
                   "disabled": true
@@ -7383,16 +7386,6 @@
                 {
                   "key": "branch_id",
                   "value": "{{branchId}}",
-                  "disabled": true
-                },
-                {
-                  "key": "trend_start_date",
-                  "value": "2026-11-26",
-                  "disabled": true
-                },
-                {
-                  "key": "trend_end_date",
-                  "value": "2026-11-26",
                   "disabled": true
                 },
                 {
@@ -9835,7 +9828,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"title\": \"Sample title\",\n  \"event_type\": \"Sample event type\",\n  \"event_date\": \"2026-11-26\",\n  \"target_type\": \"Sample target type\",\n  \"calendar_id\": \"{{calendarId}}\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"description\": \"Sample description\",\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_all_day\": false\n}",
+              "raw": "{\n  \"title\": \"Sample title\",\n  \"event_type\": \"Sample event type\",\n  \"event_date\": \"2026-11-26\",\n  \"target_type\": \"Sample target type\",\n  \"calendar_id\": \"{{calendarId}}\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"end_date\": \"2026-11-26\",\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_all_day\": false,\n  \"description\": \"Sample description\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -9931,7 +9924,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"event_type\": \"Sample event type\",\n  \"event_date\": \"2026-11-26\",\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_all_day\": false,\n  \"status\": \"ACTIVE\",\n  \"target_type\": \"Sample target type\",\n  \"academic_year_id\": \"{{academicYearId}}\"\n}",
+              "raw": "{\n  \"event_type\": \"Sample event type\",\n  \"event_date\": \"2026-11-26\",\n  \"end_date\": \"2026-11-26\",\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_all_day\": false,\n  \"status\": \"ACTIVE\",\n  \"target_type\": \"Sample target type\",\n  \"academic_year_id\": \"{{academicYearId}}\"\n}",
               "options": {
                 "raw": {
                   "language": "json"

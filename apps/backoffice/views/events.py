@@ -9,7 +9,8 @@ from apps.calendar.models import CalendarEventTarget, CalendarEvent, AcademicCal
 from apps.school.models.school import AcademicYear, Branch, Grade, Section, Student, Staff
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
-from shared.utils.calendar import weekend_rule_applies, parse_event_date, validate_event_date, build_event_targets
+from shared.utils.calendar import weekend_rule_applies, parse_event_date, validate_event_date, build_event_targets, \
+    filter_events_on_date, filter_events_in_range
 from shared.utils.logger import application_logger, audit_logger
 
 
@@ -22,22 +23,23 @@ class CreateCalendarEventAPIView(APIView):
 
     required_permission = "calendar.create"
 
-    @transaction.atomic
     def post(self, request):
+
+        user = request.user
+        school = request.school
+
+        application_logger.info(
+            "calendar_event_create_started",
+            user_id=str(user.id),
+            school_id=str(school.id),
+        )
+
         try:
-
-            user = request.user
-            school = request.school
-
-            application_logger.info(
-                "calendar_event_create_started",
-                user_id=str(user.id),
-                school_id=str(school.id),
-            )
 
             title = request.data.get("title")
             event_type = request.data.get("event_type")
             event_date = request.data.get("event_date")
+            end_date = request.data.get("end_date") or None
             target_type = request.data.get("target_type")
             calendar_id = request.data.get("calendar_id")
 
@@ -76,7 +78,7 @@ class CreateCalendarEventAPIView(APIView):
                 )
 
             # ----------------------------------------------------
-            # Parse event date
+            # Parse dates
             # ----------------------------------------------------
 
             event_date = parse_event_date(event_date)
@@ -85,6 +87,19 @@ class CreateCalendarEventAPIView(APIView):
                 return CustomResponse.errorResponse(
                     description="Invalid event date. Use YYYY-MM-DD format."
                 )
+
+            if end_date:
+
+                end_date = parse_event_date(end_date)
+
+                if end_date is None:
+                    return CustomResponse.errorResponse(
+                        description="Invalid end date. Use YYYY-MM-DD format."
+                    )
+
+                # same day as the start = single-day event
+                if end_date == event_date:
+                    end_date = None
 
             # ----------------------------------------------------
             # Get calendar
@@ -106,13 +121,17 @@ class CreateCalendarEventAPIView(APIView):
                 )
 
             # ----------------------------------------------------
-            # Validate event date
+            # Validate dates
+            #   - end >= start, only HOLIDAY can have end_date
+            #   - start and end inside the term
+            #   - non-holiday events: not on a weekend (holidays allowed)
             # ----------------------------------------------------
 
             error = validate_event_date(
                 calendar=calendar,
                 event_date=event_date,
                 event_type=event_type,
+                end_date=end_date,
             )
 
             if error:
@@ -143,39 +162,46 @@ class CreateCalendarEventAPIView(APIView):
                     )
 
             # ----------------------------------------------------
-            # Create event
+            # Create event + targets together (all or nothing)
             # ----------------------------------------------------
 
-            event = CalendarEvent.objects.create(
-                school=school,
-                calendar=calendar,
-                title=title,
-                description=request.data.get("description"),
-                event_type=event_type,
-                event_date=event_date,
-                start_time=request.data.get("start_time"),
-                end_time=request.data.get("end_time"),
-                is_all_day=request.data.get(
-                    "is_all_day",
-                    False,
-                ),
-            )
+            with transaction.atomic():
 
-            # ----------------------------------------------------
-            # Create targets
-            # ----------------------------------------------------
+                event = CalendarEvent.objects.create(
+                    school=school,
+                    calendar=calendar,
+                    title=title,
+                    description=request.data.get("description") or "",
+                    event_type=event_type,
+                    event_date=event_date,
+                    end_date=end_date,
+                    start_time=request.data.get("start_time"),
+                    end_time=request.data.get("end_time"),
+                    is_all_day=request.data.get(
+                        "is_all_day",
+                        False,
+                    ),
+                )
 
-            targets = build_event_targets(
-                event=event,
-                target_type=target_type,
-                school=school,
-                academic_year=academic_year,
-                data=request.data,
-            )
+                targets = build_event_targets(
+                    event=event,
+                    target_type=target_type,
+                    school=school,
+                    academic_year=academic_year,
+                    data=request.data,
+                )
 
-            CalendarEventTarget.objects.bulk_create(
-                targets
-            )
+                # No valid targets (e.g. wrong grade_ids) = nobody would
+                # see this event -> undo the event and tell the admin
+                if not targets:
+                    transaction.set_rollback(True)
+                    return CustomResponse.errorResponse(
+                        description="No valid targets found for this event."
+                    )
+
+                CalendarEventTarget.objects.bulk_create(
+                    targets
+                )
 
             # ----------------------------------------------------
             # Audit log
@@ -186,6 +212,9 @@ class CreateCalendarEventAPIView(APIView):
                 user_id=str(user.id),
                 school_id=str(school.id),
                 event_id=str(event.id),
+                event_type=event_type,
+                event_date=str(event_date),
+                end_date=str(end_date) if end_date else None,
                 target_type=target_type,
                 target_count=len(targets),
             )
@@ -194,11 +223,23 @@ class CreateCalendarEventAPIView(APIView):
                 description="Calendar event created successfully.",
                 data={
                     "id": str(event.id),
+                    "event_date": event.event_date,
+                    "end_date": event.end_date,
                 },
             )
-        except Exception as e:
-            return CustomResponse.errorResponse(description=str(e))
 
+        except Exception as e:
+
+            application_logger.exception(
+                "calendar_event_create_failed",
+                user_id=str(user.id),
+                school_id=str(school.id),
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to create calendar event.",
+            )
 class CalendarEventListAPIView(APIView):
 
     permission_classes = [IsAuthenticated,HasPermission,]
@@ -292,9 +333,28 @@ class CalendarEventListAPIView(APIView):
 
         if event_date:
 
-            events = events.filter(
-                event_date=event_date
+            parsed_event_date = parse_event_date(event_date)
+
+            if parsed_event_date is None:
+                return CustomResponse.errorResponse(
+                    description="Invalid event_date. Use YYYY-MM-DD format."
+                )
+
+            events = filter_events_on_date(events, parsed_event_date)
+
+        parsed_from_date = parse_event_date(from_date) if from_date else None
+        parsed_to_date = parse_event_date(to_date) if to_date else None
+
+        if (from_date and parsed_from_date is None) or (to_date and parsed_to_date is None):
+            return CustomResponse.errorResponse(
+                description="Invalid from_date / to_date. Use YYYY-MM-DD format."
             )
+
+        events = filter_events_in_range(
+            events,
+            parsed_from_date,
+            parsed_to_date,
+        )
 
         if from_date:
 
@@ -393,6 +453,7 @@ class CalendarEventListAPIView(APIView):
                 "description": event.description,
                 "event_type": event.event_type,
                 "event_date": event.event_date,
+                "end_date": event.end_date,
                 "start_time": event.start_time,
                 "end_time": event.end_time,
                 "is_all_day": event.is_all_day,
@@ -507,6 +568,30 @@ class UpdateCalendarEventAPIView(APIView):
             return CustomResponse.errorResponse(
                 description="Invalid event date. Use YYYY-MM-DD format."
             )
+        if "end_date" in request.data:
+            end_date = request.data.get("end_date") or None
+        else:
+            end_date = event.end_date
+
+        if end_date:
+
+            end_date = parse_event_date(end_date)
+
+            if end_date is None:
+                return CustomResponse.errorResponse(
+                    description="Invalid end date. Use YYYY-MM-DD format."
+                )
+
+            if end_date == event_date:
+                end_date = None
+
+            # A multi-day holiday changed to another type -> becomes single day
+        if end_date and event_type != CalendarEvent.EventType.HOLIDAY:
+            if "end_date" in request.data:
+                return CustomResponse.errorResponse(
+                    description="Only holidays can span more than one day."
+                )
+            end_date = None
 
         # ----------------------------------------------------
         # Validate event date
@@ -521,6 +606,8 @@ class UpdateCalendarEventAPIView(APIView):
             event_date=event_date,
             event_type=event_type,
             exclude_event_id=event.id,
+            end_date=end_date,
+
         )
 
         if error:
@@ -546,6 +633,8 @@ class UpdateCalendarEventAPIView(APIView):
         event.event_type = event_type
 
         event.event_date = event_date
+
+        event.end_date = end_date
 
         event.start_time = request.data.get(
             "start_time",

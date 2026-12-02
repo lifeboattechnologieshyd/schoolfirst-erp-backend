@@ -3904,18 +3904,104 @@ class StaffLeaveReviewAPIView(APIView):
 
 
 
+SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
 
 
 
-STUDENT_ATTENDANCE_WORKING_DAYS=26
+STATUS = StudentAttendance.AttendanceStatus
 
+
+def attendance_counts():
+    """Conditional counts used by every aggregation in this view."""
+    return {
+        "present": Count("id", filter=Q(status=STATUS.PRESENT)),
+        "absent": Count("id", filter=Q(status=STATUS.ABSENT)),
+        "late": Count("id", filter=Q(status=STATUS.LATE)),
+        "leave": Count("id", filter=Q(status=STATUS.LEAVE)),
+        "half_day": Count("id", filter=Q(status=STATUS.HALF_DAY)),
+        "records": Count("id"),
+        "working_days": Count("attendance_date", distinct=True),
+        "marked_students": Count("student_id", distinct=True),
+    }
+
+
+def attendance_metrics(counts, total_students):
+    """
+    counts: dict with present/absent/late/leave/half_day/records/working_days
+    Returns the numbers + percentages for one group (overall / class / month).
+    """
+
+    present = counts.get("present") or 0
+    absent = counts.get("absent") or 0
+    late = counts.get("late") or 0
+    leave = counts.get("leave") or 0
+    half_day = counts.get("half_day") or 0
+    records = counts.get("records") or 0
+    working_days = counts.get("working_days") or 0
+
+    attended_units = present + late + (half_day * 0.5)
+    eligible_student_days = present + absent + late + half_day   # leave excluded
+    expected_student_days = working_days * total_students
+
+    attendance_percentage = (
+        round((attended_units / eligible_student_days) * 100, 2)
+        if eligible_student_days
+        else 0
+    )
+
+    marking_coverage = (
+        round((records / expected_student_days) * 100, 2)
+        if expected_student_days
+        else 0
+    )
+
+    return {
+        "working_days": working_days,
+        "expected_student_days": expected_student_days,
+        "attendance_records": records,
+        "present": present,
+        "absent": absent,
+        "late": late,
+        "leave": leave,
+        "half_day": half_day,
+        "attended_units": attended_units,
+        "eligible_student_days": eligible_student_days,
+        "attendance_percentage": attendance_percentage,
+        "marking_coverage": marking_coverage,
+    }
+
+
+def parse_uuid_param(value, field_name):
+    """Returns (uuid_or_None, error_response_or_None)."""
+    if not value:
+        return None, None
+    try:
+        return uuid.UUID(str(value)), None
+    except (ValueError, TypeError, AttributeError):
+        return None, CustomResponse.errorResponse(
+            description=f"Invalid {field_name}."
+        )
+
+
+def parse_date_param(value, field_name):
+    """Returns (date_or_None, error_response_or_None)."""
+    if not value:
+        return None, None
+    parsed = parse_date(str(value))
+    if not parsed:
+        return None, CustomResponse.errorResponse(
+            description=f"Invalid {field_name}. Use YYYY-MM-DD."
+        )
+    return parsed, None
 
 
 class StudentAttendanceSummaryAPIView(APIView):
+
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_attendance.view"
 
     def get(self, request):
+
         school = request.school
 
         if school is None:
@@ -3923,336 +4009,108 @@ class StudentAttendanceSummaryAPIView(APIView):
                 description="School not found."
             )
 
+        params = request.query_params
+
         try:
-            # =========================================================
-            # QUERY PARAMETERS
-            # =========================================================
 
-            attendance_date = request.query_params.get(
-                "attendance_date"
-            )
-
-            start_date = request.query_params.get(
-                "start_date"
-            )
-
-            end_date = request.query_params.get(
-                "end_date"
-            )
-
-            student_id = request.query_params.get(
-                "student_id"
-            )
-
-            grade_id = request.query_params.get(
-                "grade_id"
-            )
-
-            section_id = request.query_params.get(
-                "section_id"
-            )
-
-            branch_id = request.query_params.get(
-                "branch_id"
-            )
-
-            trend_start_date = request.query_params.get(
-                "trend_start_date"
-            )
-
-            trend_end_date = request.query_params.get(
-                "trend_end_date"
-            )
-
-            recent_limit = request.query_params.get(
-                "recent_limit",
-                10,
-            )
-
-            # =========================================================
-            # WORKING DAYS
-            # =========================================================
-            #
-            # Working days come from Django settings.
-            #
-            # Example:
-            #
-            # STUDENT_ATTENDANCE_WORKING_DAYS = 26
-            #
-            # We DO NOT calculate working days from attendance records.
-            # =========================================================
-
-
-
-
-
+            # =====================================================
+            # Recent limit
+            # =====================================================
 
             try:
-                working_days = int(STUDENT_ATTENDANCE_WORKING_DAYS)
-
+                recent_limit = int(params.get("recent_limit", 10))
             except (TypeError, ValueError):
                 return CustomResponse.errorResponse(
-                    description=(
-                        "Invalid STUDENT_ATTENDANCE_WORKING_DAYS "
-                        "configuration."
-                    )
-                )
-
-            if working_days <= 0:
-                return CustomResponse.errorResponse(
-                    description=(
-                        "STUDENT_ATTENDANCE_WORKING_DAYS "
-                        "must be greater than zero."
-                    )
-                )
-
-            # =========================================================
-            # VALIDATE RECENT LIMIT
-            # =========================================================
-
-            try:
-                recent_limit = int(recent_limit)
-
-            except (TypeError, ValueError):
-                return CustomResponse.errorResponse(
-                    description=(
-                        "recent_limit must be a valid number."
-                    )
+                    description="recent_limit must be a valid number."
                 )
 
             if recent_limit < 1 or recent_limit > 50:
                 return CustomResponse.errorResponse(
-                    description=(
-                        "recent_limit must be between 1 and 50."
-                    )
+                    description="recent_limit must be between 1 and 50."
                 )
 
-            # =========================================================
-            # DATE VALIDATION
-            # =========================================================
+            # =====================================================
+            # Dates
+            # =====================================================
 
-            parsed_attendance_date = None
-            parsed_start_date = None
-            parsed_end_date = None
+            parsed_attendance_date, error = parse_date_param(params.get("attendance_date"), "attendance_date")
+            if error:
+                return error
 
-            if attendance_date:
+            parsed_start_date, error = parse_date_param(params.get("start_date"), "start_date")
+            if error:
+                return error
 
-                parsed_attendance_date = parse_date(
-                    attendance_date
-                )
+            parsed_end_date, error = parse_date_param(params.get("end_date"), "end_date")
+            if error:
+                return error
 
-                if not parsed_attendance_date:
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "Invalid attendance_date. "
-                            "Use YYYY-MM-DD."
-                        )
-                    )
-
-            if start_date:
-
-                parsed_start_date = parse_date(
-                    start_date
-                )
-
-                if not parsed_start_date:
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "Invalid start_date. "
-                            "Use YYYY-MM-DD."
-                        )
-                    )
-
-            if end_date:
-
-                parsed_end_date = parse_date(
-                    end_date
-                )
-
-                if not parsed_end_date:
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "Invalid end_date. "
-                            "Use YYYY-MM-DD."
-                        )
-                    )
-
-            if (
-                parsed_start_date
-                and parsed_end_date
-                and parsed_start_date > parsed_end_date
-            ):
+            if parsed_start_date and parsed_end_date and parsed_start_date > parsed_end_date:
                 return CustomResponse.errorResponse(
-                    description=(
-                        "start_date cannot be after end_date."
-                    )
+                    description="start_date cannot be after end_date."
                 )
 
-            # =========================================================
-            # UUID VALIDATION
-            # =========================================================
-
-            def parse_uuid(value, field_name):
-
-                if not value:
-                    return None, None
-
-                try:
-                    parsed_uuid = uuid.UUID(
-                        str(value)
-                    )
-
-                except (
-                    ValueError,
-                    TypeError,
-                    AttributeError,
-                ):
-                    return None, (
-                        CustomResponse.errorResponse(
-                            description=(
-                                f"Invalid {field_name}."
-                            )
-                        )
-                    )
-
-                return parsed_uuid, None
-
-            student_uuid, error = parse_uuid(
-                student_id,
-                "student ID",
-            )
-
-            if error:
-                return error
-
-            grade_uuid, error = parse_uuid(
-                grade_id,
-                "grade ID",
-            )
-
-            if error:
-                return error
-
-            section_uuid, error = parse_uuid(
-                section_id,
-                "section ID",
-            )
-
-            if error:
-                return error
-
-            branch_uuid, error = parse_uuid(
-                branch_id,
-                "branch ID",
-            )
-
-            if error:
-                return error
-
-            # =========================================================
-            # RESOLVE REPORT RANGE
-            # =========================================================
-
-            today = timezone.localdate()
+            today = datetime.now(SCHOOL_TIME_ZONE).date()
 
             if parsed_attendance_date:
-
-                report_start_date = (
-                    parsed_attendance_date
-                )
-
-                report_end_date = (
-                    parsed_attendance_date
-                )
-
-                is_single_date = True
-
+                report_start_date = report_end_date = parsed_attendance_date
             elif parsed_start_date or parsed_end_date:
-
-                report_start_date = (
-                    parsed_start_date
-                    or parsed_end_date
-                )
-
-                report_end_date = (
-                    parsed_end_date
-                    or parsed_start_date
-                )
-
-                is_single_date = (
-                    report_start_date
-                    == report_end_date
-                )
-
+                report_start_date = parsed_start_date or parsed_end_date
+                report_end_date = parsed_end_date or parsed_start_date
             else:
+                report_start_date = report_end_date = today
 
-                report_start_date = today
-                report_end_date = today
+            trend_start, error = parse_date_param(params.get("trend_start_date"), "trend_start_date")
+            if error:
+                return error
 
-                is_single_date = True
+            trend_end, error = parse_date_param(params.get("trend_end_date"), "trend_end_date")
+            if error:
+                return error
 
-            # =========================================================
-            # VALIDATE STUDENT
-            # =========================================================
+            trend_start = trend_start or report_start_date
+            trend_end = trend_end or report_end_date
 
-            if student_uuid:
+            if trend_start > trend_end:
+                return CustomResponse.errorResponse(
+                    description="trend_start_date cannot be after trend_end_date."
+                )
 
-                if not Student.objects.filter(
-                    id=student_uuid,
-                    school=school,
-                ).exists():
+            # =====================================================
+            # IDs
+            # =====================================================
 
-                    return CustomResponse.errorResponse(
-                        description="Student not found."
-                    )
+            student_uuid, error = parse_uuid_param(params.get("student_id"), "student ID")
+            if error:
+                return error
 
-            # =========================================================
-            # VALIDATE GRADE
-            # =========================================================
+            grade_uuid, error = parse_uuid_param(params.get("grade_id"), "grade ID")
+            if error:
+                return error
 
-            if grade_uuid:
+            section_uuid, error = parse_uuid_param(params.get("section_id"), "section ID")
+            if error:
+                return error
 
-                if not Grade.objects.filter(
-                    id=grade_uuid,
-                    school=school,
-                ).exists():
+            branch_uuid, error = parse_uuid_param(params.get("branch_id"), "branch ID")
+            if error:
+                return error
 
-                    return CustomResponse.errorResponse(
-                        description="Grade not found."
-                    )
+            if student_uuid and not Student.objects.filter(id=student_uuid, school=school).exists():
+                return CustomResponse.errorResponse(description="Student not found.")
 
-            # =========================================================
-            # VALIDATE SECTION
-            # =========================================================
+            if grade_uuid and not Grade.objects.filter(id=grade_uuid, school=school).exists():
+                return CustomResponse.errorResponse(description="Grade not found.")
 
-            if section_uuid:
+            if section_uuid and not Section.objects.filter(id=section_uuid, grade__school=school).exists():
+                return CustomResponse.errorResponse(description="Section not found.")
 
-                if not Section.objects.filter(
-                    id=section_uuid,
-                ).exists():
+            if branch_uuid and not Branch.objects.filter(id=branch_uuid, school=school).exists():
+                return CustomResponse.errorResponse(description="Branch not found.")
 
-                    return CustomResponse.errorResponse(
-                        description="Section not found."
-                    )
-
-            # =========================================================
-            # VALIDATE BRANCH
-            # =========================================================
-
-            if branch_uuid:
-
-                if not Branch.objects.filter(
-                    id=branch_uuid,
-                    school=school,
-                ).exists():
-
-                    return CustomResponse.errorResponse(
-                        description="Branch not found."
-                    )
-
-            # =========================================================
-            # STUDENT POPULATION
-            # =========================================================
+            # =====================================================
+            # Student population (ACTIVE, filtered)
+            # =====================================================
 
             students = Student.objects.filter(
                 school=school,
@@ -4260,914 +4118,134 @@ class StudentAttendanceSummaryAPIView(APIView):
             )
 
             if student_uuid:
-                students = students.filter(
-                    id=student_uuid
-                )
-
+                students = students.filter(id=student_uuid)
             if grade_uuid:
-                students = students.filter(
-                    grade_id=grade_uuid
-                )
-
+                students = students.filter(grade_id=grade_uuid)
             if section_uuid:
-                students = students.filter(
-                    section_id=section_uuid
-                )
-
+                students = students.filter(section_id=section_uuid)
             if branch_uuid:
-                students = students.filter(
-                    branch_id=branch_uuid
-                )
+                students = students.filter(branch_id=branch_uuid)
 
             total_students = students.count()
 
-            # =========================================================
-            # ATTENDANCE QUERY
-            # =========================================================
+            student_ids = students.values("id")
 
             attendance = StudentAttendance.objects.filter(
                 school=school,
-                student_id__in=students.values("id"),
-                attendance_date__range=[
-                    report_start_date,
-                    report_end_date,
-                ],
-            ).select_related(
-                "student",
-                "grade",
-                "section",
-                "branch",
-                "marked_by",
+                student_id__in=student_ids,
+                attendance_date__range=[report_start_date, report_end_date],
             )
 
-            # =========================================================
-            # OVERALL SUMMARY
-            # =========================================================
+            # =====================================================
+            # Overall (1 query)
+            # =====================================================
 
-            if is_single_date:
-
-                # -----------------------------------------------------
-                # SINGLE DAY
-                #
-                # One student = one attendance status.
-                # -----------------------------------------------------
-
-                attendance_records = list(
-                    attendance.order_by(
-                        "student_id",
-                        "-created_at",
-                    )
-                )
-
-                student_attendance = {}
-
-                for record in attendance_records:
-
-                    if record.student_id not in (
-                        student_attendance
-                    ):
-                        student_attendance[
-                            record.student_id
-                        ] = record
-
-                marked_students = len(
-                    student_attendance
-                )
-
-                attendance_records_count = (
-                    marked_students
-                )
-
-                present = 0
-                absent = 0
-                late = 0
-                leave = 0
-                half_day = 0
-
-                for record in (
-                    student_attendance.values()
-                ):
-
-                    if (
-                        record.status
-                        == StudentAttendance
-                        .AttendanceStatus
-                        .PRESENT
-                    ):
-                        present += 1
-
-                    elif (
-                        record.status
-                        == StudentAttendance
-                        .AttendanceStatus
-                        .ABSENT
-                    ):
-                        absent += 1
-
-                    elif (
-                        record.status
-                        == StudentAttendance
-                        .AttendanceStatus
-                        .LATE
-                    ):
-                        late += 1
-
-                    elif (
-                        record.status
-                        == StudentAttendance
-                        .AttendanceStatus
-                        .LEAVE
-                    ):
-                        leave += 1
-
-                    elif (
-                        record.status
-                        == StudentAttendance
-                        .AttendanceStatus
-                        .HALF_DAY
-                    ):
-                        half_day += 1
-
-            else:
-
-                # -----------------------------------------------------
-                # DATE RANGE
-                #
-                # Count all attendance records.
-                # -----------------------------------------------------
-
-                marked_students = (
-                    attendance
-                    .values("student_id")
-                    .distinct()
-                    .count()
-                )
-
-                attendance_records_count = (
-                    attendance.count()
-                )
-
-                present = attendance.filter(
-                    status=(
-                        StudentAttendance
-                        .AttendanceStatus
-                        .PRESENT
-                    )
-                ).count()
-
-                absent = attendance.filter(
-                    status=(
-                        StudentAttendance
-                        .AttendanceStatus
-                        .ABSENT
-                    )
-                ).count()
-
-                late = attendance.filter(
-                    status=(
-                        StudentAttendance
-                        .AttendanceStatus
-                        .LATE
-                    )
-                ).count()
-
-                leave = attendance.filter(
-                    status=(
-                        StudentAttendance
-                        .AttendanceStatus
-                        .LEAVE
-                    )
-                ).count()
-
-                half_day = attendance.filter(
-                    status=(
-                        StudentAttendance
-                        .AttendanceStatus
-                        .HALF_DAY
-                    )
-                ).count()
-
-            # =========================================================
-            # OVERALL ATTENDANCE CALCULATION
-            #
-            # PRESENT = 1
-            # LATE = 1
-            # HALF_DAY = 0.5
-            # ABSENT = 0
-            # LEAVE = excluded
-            # =========================================================
-
-            attended_units = (
-                present
-                + late
-                + (half_day * 0.5)
-            )
-
-            # ---------------------------------------------------------
-            # Expected student attendance
-            #
-            # For a single student:
-            #
-            #   working_days × 1
-            #
-            # For multiple students:
-            #
-            #   working_days × total_students
-            #
-            # ---------------------------------------------------------
-
-            expected_student_days = (
-                working_days
-                * total_students
-            )
-
-            # ---------------------------------------------------------
-            # Leave units
-            #
-            # Currently leave records are counted as one unit.
-            # ---------------------------------------------------------
-
-            leave_units = leave
-
-            eligible_student_days = (
-                expected_student_days
-                - leave_units
-            )
-
-            if eligible_student_days < 0:
-                eligible_student_days = 0
-
-            # ---------------------------------------------------------
-            # Percentage
-            # ---------------------------------------------------------
-
-            if eligible_student_days > 0:
-
-                attendance_percentage = round(
-                    (
-                        attended_units
-                        / eligible_student_days
-                    ) * 100,
-                    2,
-                )
-
-            else:
-
-                attendance_percentage = 0
-
-            # =========================================================
-            # OVERALL RESPONSE
-            # =========================================================
+            overall_counts = attendance.aggregate(**attendance_counts())
 
             overall = {
                 "total_students": total_students,
-
-                "working_days": working_days,
-
-                "expected_student_days": (
-                    expected_student_days
-                ),
-
-                "marked_students": marked_students,
-
-                "attendance_records": (
-                    attendance_records_count
-                ),
-
-                "present": present,
-
-                "absent": absent,
-
-                "late": late,
-
-                "leave": leave,
-
-                "half_day": half_day,
-
-                "attended_units": (
-                    attended_units
-                ),
-
-                "eligible_student_days": (
-                    eligible_student_days
-                ),
-
-                "attendance_percentage": (
-                    attendance_percentage
-                ),
+                "marked_students": overall_counts["marked_students"] or 0,
+                **attendance_metrics(overall_counts, total_students),
             }
 
-            # =========================================================
-            # GRADE + SECTION SUMMARY
-            # =========================================================
+            # =====================================================
+            # Grade + section (2 queries)
+            # Grouped by the student's CURRENT grade/section
+            # =====================================================
 
-            class_summary = (
+            class_totals = (
                 students
-                .values(
-                    "grade_id",
-                    "grade__name",
-                    "section_id",
-                    "section__name",
-                )
-                .annotate(
-                    total_students=Count(
-                        "id",
-                        distinct=True,
-                    )
-                )
-                .order_by(
-                    "grade__name",
-                    "section__name",
-                )
+                .values("grade_id", "grade__name", "section_id", "section__name")
+                .annotate(total_students=Count("id", distinct=True))
+                .order_by("grade__name", "section__name")
             )
+
+            class_counts = {
+                (row["student__grade_id"], row["student__section_id"]): row
+                for row in (
+                    attendance
+                    .values("student__grade_id", "student__section_id")
+                    .annotate(**attendance_counts())
+                )
+            }
 
             grades = []
 
-            for class_data in class_summary:
+            for class_row in class_totals:
 
-                class_grade_id = (
-                    class_data["grade_id"]
-                )
-
-                class_section_id = (
-                    class_data["section_id"]
-                )
-
-                class_students = students.filter(
-                    grade_id=class_grade_id,
-                    section_id=class_section_id,
-                )
-
-                class_student_ids = list(
-                    class_students.values_list(
-                        "id",
-                        flat=True,
-                    )
-                )
-
-                class_total_students = len(
-                    class_student_ids
-                )
-
-                class_attendance = (
-                    attendance.filter(
-                        student_id__in=class_student_ids
-                    )
-                )
-
-                # -----------------------------------------------------
-                # Single day
-                # -----------------------------------------------------
-
-                if is_single_date:
-
-                    class_records = (
-                        class_attendance
-                        .order_by(
-                            "student_id",
-                            "-created_at",
-                        )
-                    )
-
-                    class_student_attendance = {}
-
-                    for record in class_records:
-
-                        if (
-                            record.student_id
-                            not in class_student_attendance
-                        ):
-                            class_student_attendance[
-                                record.student_id
-                            ] = record
-
-                    class_present = 0
-                    class_absent = 0
-                    class_late = 0
-                    class_leave = 0
-                    class_half_day = 0
-
-                    for record in (
-                        class_student_attendance.values()
-                    ):
-
-                        if (
-                            record.status
-                            == StudentAttendance
-                            .AttendanceStatus
-                            .PRESENT
-                        ):
-                            class_present += 1
-
-                        elif (
-                            record.status
-                            == StudentAttendance
-                            .AttendanceStatus
-                            .ABSENT
-                        ):
-                            class_absent += 1
-
-                        elif (
-                            record.status
-                            == StudentAttendance
-                            .AttendanceStatus
-                            .LATE
-                        ):
-                            class_late += 1
-
-                        elif (
-                            record.status
-                            == StudentAttendance
-                            .AttendanceStatus
-                            .LEAVE
-                        ):
-                            class_leave += 1
-
-                        elif (
-                            record.status
-                            == StudentAttendance
-                            .AttendanceStatus
-                            .HALF_DAY
-                        ):
-                            class_half_day += 1
-
-                # -----------------------------------------------------
-                # Date range
-                # -----------------------------------------------------
-
-                else:
-
-                    class_present = (
-                        class_attendance.filter(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .PRESENT
-                            )
-                        ).count()
-                    )
-
-                    class_absent = (
-                        class_attendance.filter(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .ABSENT
-                            )
-                        ).count()
-                    )
-
-                    class_late = (
-                        class_attendance.filter(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .LATE
-                            )
-                        ).count()
-                    )
-
-                    class_leave = (
-                        class_attendance.filter(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .LEAVE
-                            )
-                        ).count()
-                    )
-
-                    class_half_day = (
-                        class_attendance.filter(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .HALF_DAY
-                            )
-                        ).count()
-                    )
-
-                # -----------------------------------------------------
-                # Class attendance units
-                # -----------------------------------------------------
-
-                class_attended_units = (
-                    class_present
-                    + class_late
-                    + (
-                        class_half_day
-                        * 0.5
-                    )
-                )
-
-                # -----------------------------------------------------
-                # Expected class student days
-                # -----------------------------------------------------
-
-                class_expected_days = (
-                    working_days
-                    * class_total_students
-                )
-
-                class_eligible_days = (
-                    class_expected_days
-                    - class_leave
-                )
-
-                if class_eligible_days < 0:
-                    class_eligible_days = 0
-
-                # -----------------------------------------------------
-                # Percentage
-                # -----------------------------------------------------
-
-                if class_eligible_days > 0:
-
-                    class_percentage = round(
-                        (
-                            class_attended_units
-                            / class_eligible_days
-                        ) * 100,
-                        2,
-                    )
-
-                else:
-
-                    class_percentage = 0
-
-                # -----------------------------------------------------
-                # Response
-                # -----------------------------------------------------
+                key = (class_row["grade_id"], class_row["section_id"])
+                class_total = class_row["total_students"]
+                metrics = attendance_metrics(class_counts.get(key, {}), class_total)
 
                 grades.append(
                     {
                         "grade": {
-                            "id": (
-                                str(
-                                    class_grade_id
-                                )
-                                if class_grade_id
-                                else None
-                            ),
-
-                            "name": (
-                                class_data[
-                                    "grade__name"
-                                ]
-                            ),
+                            "id": str(class_row["grade_id"]) if class_row["grade_id"] else None,
+                            "name": class_row["grade__name"],
                         },
-
                         "section": {
-                            "id": (
-                                str(
-                                    class_section_id
-                                )
-                                if class_section_id
-                                else None
-                            ),
-
-                            "name": (
-                                class_data[
-                                    "section__name"
-                                ]
-                            ),
+                            "id": str(class_row["section_id"]) if class_row["section_id"] else None,
+                            "name": class_row["section__name"],
                         },
-
-                        "total_students": (
-                            class_total_students
-                        ),
-
-                        "working_days": (
-                            working_days
-                        ),
-
-                        "present": (
-                            class_present
-                        ),
-
-                        "absent": (
-                            class_absent
-                        ),
-
-                        "late": (
-                            class_late
-                        ),
-
-                        "leave": (
-                            class_leave
-                        ),
-
-                        "half_day": (
-                            class_half_day
-                        ),
-
-                        "attendance_percentage": (
-                            class_percentage
-                        ),
+                        "total_students": class_total,
+                        "working_days": metrics["working_days"],
+                        "present": metrics["present"],
+                        "absent": metrics["absent"],
+                        "late": metrics["late"],
+                        "leave": metrics["leave"],
+                        "half_day": metrics["half_day"],
+                        "attendance_percentage": metrics["attendance_percentage"],
+                        "marking_coverage": metrics["marking_coverage"],
                     }
                 )
 
-            # =========================================================
-            # MONTHLY TREND
-            # =========================================================
-            #
-            # Working days are ALWAYS the configured value.
-            # =========================================================
+            # =====================================================
+            # Monthly trend (1 query)
+            # =====================================================
 
-            if trend_start_date:
-
-                parsed_trend_start = parse_date(
-                    trend_start_date
-                )
-
-                if not parsed_trend_start:
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "Invalid trend_start_date. "
-                            "Use YYYY-MM-DD."
-                        )
-                    )
-
-            else:
-
-                parsed_trend_start = (
-                    report_start_date
-                )
-
-            if trend_end_date:
-
-                parsed_trend_end = parse_date(
-                    trend_end_date
-                )
-
-                if not parsed_trend_end:
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "Invalid trend_end_date. "
-                            "Use YYYY-MM-DD."
-                        )
-                    )
-
-            else:
-
-                parsed_trend_end = (
-                    report_end_date
-                )
-
-            if parsed_trend_start > parsed_trend_end:
-                return CustomResponse.errorResponse(
-                    description=(
-                        "trend_start_date cannot be "
-                        "after trend_end_date."
-                    )
-                )
-
-            # =========================================================
-            # TREND ATTENDANCE
-            # =========================================================
-
-            trend_attendance = (
-                StudentAttendance.objects.filter(
+            monthly_rows = (
+                StudentAttendance.objects
+                .filter(
                     school=school,
-                    student_id__in=students.values("id"),
-                    attendance_date__range=[
-                        parsed_trend_start,
-                        parsed_trend_end,
-                    ],
+                    student_id__in=student_ids,
+                    attendance_date__range=[trend_start, trend_end],
                 )
-            )
-
-            # =========================================================
-            # MONTHLY SUMMARY
-            # =========================================================
-
-            monthly_summary = (
-                trend_attendance
-                .annotate(
-                    month=TruncMonth(
-                        "attendance_date"
-                    )
-                )
+                .annotate(month=TruncMonth("attendance_date"))
                 .values("month")
-                .annotate(
-                    total_records=Count(
-                        "id"
-                    ),
-
-                    present=Count(
-                        "id",
-                        filter=Q(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .PRESENT
-                            )
-                        ),
-                    ),
-
-                    absent=Count(
-                        "id",
-                        filter=Q(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .ABSENT
-                            )
-                        ),
-                    ),
-
-                    late=Count(
-                        "id",
-                        filter=Q(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .LATE
-                            )
-                        ),
-                    ),
-
-                    leave=Count(
-                        "id",
-                        filter=Q(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .LEAVE
-                            )
-                        ),
-                    ),
-
-                    half_day=Count(
-                        "id",
-                        filter=Q(
-                            status=(
-                                StudentAttendance
-                                .AttendanceStatus
-                                .HALF_DAY
-                            )
-                        ),
-                    ),
-                )
+                .annotate(**attendance_counts())
                 .order_by("month")
             )
 
             monthly_trend = []
 
-            for item in monthly_summary:
+            for row in monthly_rows:
 
-                total_records = (
-                    item["total_records"] or 0
-                )
-
-                month_present = (
-                    item["present"] or 0
-                )
-
-                month_absent = (
-                    item["absent"] or 0
-                )
-
-                month_late = (
-                    item["late"] or 0
-                )
-
-                month_leave = (
-                    item["leave"] or 0
-                )
-
-                month_half_day = (
-                    item["half_day"] or 0
-                )
-
-                # -----------------------------------------------------
-                # Attendance units
-                # -----------------------------------------------------
-
-                month_attended_units = (
-                    month_present
-                    + month_late
-                    + (
-                        month_half_day
-                        * 0.5
-                    )
-                )
-
-                # -----------------------------------------------------
-                # Number of students
-                # -----------------------------------------------------
-
-                month_expected_days = (
-                    working_days
-                    * total_students
-                )
-
-                # -----------------------------------------------------
-                # Eligible days
-                # -----------------------------------------------------
-
-                month_eligible_days = (
-                    month_expected_days
-                    - month_leave
-                )
-
-                if month_eligible_days < 0:
-                    month_eligible_days = 0
-
-                # -----------------------------------------------------
-                # Percentage
-                # -----------------------------------------------------
-
-                if month_eligible_days > 0:
-
-                    month_percentage = round(
-                        (
-                            month_attended_units
-                            / month_eligible_days
-                        ) * 100,
-                        2,
-                    )
-
-                else:
-
-                    month_percentage = 0
+                metrics = attendance_metrics(row, total_students)
 
                 monthly_trend.append(
                     {
-                        "month": (
-                            item[
-                                "month"
-                            ].strftime("%b")
-                        ),
-
-                        "year": (
-                            item[
-                                "month"
-                            ].year
-                        ),
-
-                        "working_days": (
-                            working_days
-                        ),
-
-                        "expected_student_days": (
-                            month_expected_days
-                        ),
-
-                        "total_attendance_records": (
-                            total_records
-                        ),
-
-                        "present": (
-                            month_present
-                        ),
-
-                        "absent": (
-                            month_absent
-                        ),
-
-                        "late": (
-                            month_late
-                        ),
-
-                        "leave": (
-                            month_leave
-                        ),
-
-                        "half_day": (
-                            month_half_day
-                        ),
-
-                        "attendance_percentage": (
-                            month_percentage
-                        ),
+                        "month": row["month"].strftime("%b"),
+                        "year": row["month"].year,
+                        "working_days": metrics["working_days"],
+                        "expected_student_days": metrics["expected_student_days"],
+                        "total_attendance_records": metrics["attendance_records"],
+                        "present": metrics["present"],
+                        "absent": metrics["absent"],
+                        "late": metrics["late"],
+                        "leave": metrics["leave"],
+                        "half_day": metrics["half_day"],
+                        "attendance_percentage": metrics["attendance_percentage"],
+                        "marking_coverage": metrics["marking_coverage"],
                     }
                 )
 
-            # =========================================================
-            # RECENT ABSENTEES
-            #
-            # Respect selected date range.
-            # =========================================================
-
-            recent_absent_attendance = (
-                StudentAttendance.objects.filter(
-                    school=school,
-                    student_id__in=students.values("id"),
-                    status=(
-                        StudentAttendance
-                        .AttendanceStatus
-                        .ABSENT
-                    ),
-                    attendance_date__range=[
-                        report_start_date,
-                        report_end_date,
-                    ],
-                )
-            )
+            # =====================================================
+            # Recent absentees (1 query, report range)
+            # =====================================================
 
             recent_absentees = (
-                recent_absent_attendance
+                attendance
+                .filter(status=STATUS.ABSENT)
                 .values(
                     "student_id",
                     "student__name",
@@ -5178,210 +4256,85 @@ class StudentAttendanceSummaryAPIView(APIView):
                     "section__name",
                 )
                 .annotate(
-                    absent_days=Count(
-                        "id"
-                    ),
-
-                    latest_absent_date=Max(
-                        "attendance_date"
-                    ),
+                    absent_days=Count("id"),
+                    latest_absent_date=Max("attendance_date"),
                 )
-                .order_by(
-                    "-latest_absent_date",
-                    "student__name",
-                )[:recent_limit]
+                .order_by("-latest_absent_date", "student__name")[:recent_limit]
             )
 
-            recent_absentees_data = []
+            recent_absentees_data = [
+                {
+                    "student": {
+                        "id": str(item["student_id"]),
+                        "name": item["student__name"],
+                        "admission_number": item["student__admission_number"],
+                    },
+                    "grade": {
+                        "id": str(item["grade_id"]) if item["grade_id"] else None,
+                        "name": item["grade__name"],
+                    },
+                    "section": {
+                        "id": str(item["section_id"]) if item["section_id"] else None,
+                        "name": item["section__name"],
+                    },
+                    "absent_days": item["absent_days"],
+                    "latest_absent_date": str(item["latest_absent_date"]),
+                }
+                for item in recent_absentees
+            ]
 
-            for item in recent_absentees:
-
-                recent_absentees_data.append(
-                    {
-                        "student": {
-                            "id": str(
-                                item[
-                                    "student_id"
-                                ]
-                            ),
-
-                            "name": item[
-                                "student__name"
-                            ],
-
-                            "admission_number": (
-                                item[
-                                    "student__admission_number"
-                                ]
-                            ),
-                        },
-
-                        "grade": {
-                            "id": (
-                                str(
-                                    item[
-                                        "grade_id"
-                                    ]
-                                )
-                                if item[
-                                    "grade_id"
-                                ]
-                                else None
-                            ),
-
-                            "name": item[
-                                "grade__name"
-                            ],
-                        },
-
-                        "section": {
-                            "id": (
-                                str(
-                                    item[
-                                        "section_id"
-                                    ]
-                                )
-                                if item[
-                                    "section_id"
-                                ]
-                                else None
-                            ),
-
-                            "name": item[
-                                "section__name"
-                            ],
-                        },
-
-                        "absent_days": (
-                            item[
-                                "absent_days"
-                            ]
-                        ),
-
-                        "latest_absent_date": str(
-                            item[
-                                "latest_absent_date"
-                            ]
-                        ),
-                    }
-                )
-
-            # =========================================================
-            # FINAL RESPONSE
-            # =========================================================
+            # =====================================================
+            # Response
+            # =====================================================
 
             data = {
                 "filters": {
-                    "attendance_date": (
-                        str(
-                            parsed_attendance_date
-                        )
-                        if parsed_attendance_date
-                        else None
-                    ),
-
-                    "start_date": str(
-                        report_start_date
-                    ),
-
-                    "end_date": str(
-                        report_end_date
-                    ),
-
-                    "student_id": (
-                        str(student_uuid)
-                        if student_uuid
-                        else None
-                    ),
-
-                    "grade_id": (
-                        str(grade_uuid)
-                        if grade_uuid
-                        else None
-                    ),
-
-                    "section_id": (
-                        str(section_uuid)
-                        if section_uuid
-                        else None
-                    ),
-
-                    "branch_id": (
-                        str(branch_uuid)
-                        if branch_uuid
-                        else None
-                    ),
+                    "attendance_date": str(parsed_attendance_date) if parsed_attendance_date else None,
+                    "start_date": str(report_start_date),
+                    "end_date": str(report_end_date),
+                    "student_id": str(student_uuid) if student_uuid else None,
+                    "grade_id": str(grade_uuid) if grade_uuid else None,
+                    "section_id": str(section_uuid) if section_uuid else None,
+                    "branch_id": str(branch_uuid) if branch_uuid else None,
                 },
-
                 "overall": overall,
-
                 "grades": grades,
-
                 "monthly_trend": monthly_trend,
-
-                "recent_absentees": (
-                    recent_absentees_data
-                ),
+                "recent_absentees": recent_absentees_data,
             }
 
-            # =========================================================
-            # LOG
-            # =========================================================
-
             application_logger.info(
-                "student_attendance_summary_fetched "
-                "school_id=%s "
-                "requested_by=%s "
-                "start_date=%s "
-                "end_date=%s "
-                "working_days=%s "
-                "total_students=%s "
-                "marked_students=%s "
-                "attendance_records=%s "
-                "grade_count=%s "
-                "monthly_count=%s "
-                "recent_absentees_count=%s",
-                school.id,
-                request.user.id,
-                report_start_date,
-                report_end_date,
-                working_days,
-                total_students,
-                marked_students,
-                attendance_records_count,
-                len(grades),
-                len(monthly_trend),
-                len(recent_absentees_data),
+                "student_attendance_summary_fetched",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+                start_date=str(report_start_date),
+                end_date=str(report_end_date),
+                working_days=overall["working_days"],
+                total_students=total_students,
+                marked_students=overall["marked_students"],
+                attendance_percentage=overall["attendance_percentage"],
+                grade_count=len(grades),
+                monthly_count=len(monthly_trend),
+                recent_absentees_count=len(recent_absentees_data),
             )
-
-            # =========================================================
-            # SUCCESS
-            # =========================================================
 
             return CustomResponse.successResponse(
                 data=data,
-                description=(
-                    "Student attendance summary "
-                    "fetched successfully."
-                ),
+                description="Student attendance summary fetched successfully.",
             )
 
         except Exception as e:
 
             application_logger.exception(
-                "Error while fetching student attendance "
-                "summary: %s",
-                str(e),
+                "student_attendance_summary_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+                error=str(e),
             )
 
             return CustomResponse.errorResponse(
-                description=(
-                    "Unable to fetch student attendance "
-                    "summary."
-                )
+                description="Unable to fetch student attendance summary."
             )
-
-
 
 class StudentAttendanceProfileAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
