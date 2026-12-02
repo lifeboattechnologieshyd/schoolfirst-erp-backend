@@ -1297,56 +1297,45 @@ class SchoolBannerListAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        school = request.school
 
-        student_id = request.query_params.get("student_id")
+        # student_id = request.query_params.get("student_id")
+        #
+        # try:
+        #
+        #     if not student_id:
+        #         return CustomResponse.errorResponse(
+        #             description="student_id is required.",
+        #         )
+        #
+        #     student = get_kid(student_id, request.user)
+        #
+        #     if student is None:
+        #         return CustomResponse.errorResponse(
+        #             description="Student not found.",
+        #             status=status.HTTP_404_NOT_FOUND,
+        #         )
 
-        try:
+        banners = SchoolBanner.objects.filter(
+            # Q(branch__isnull=True) | Q(branch_id=student.branch_id),
+            school_id=school,is_active=True
+        ).order_by(
+            "-created_at",
+        )
 
-            if not student_id:
-                return CustomResponse.errorResponse(
-                    description="student_id is required.",
-                )
+        data = [
+            {
+                "id": str(banner.id),
+                "image": banner.image,
 
-            student = get_kid(student_id, request.user)
+            }
+            for banner in banners
+        ]
 
-            if student is None:
-                return CustomResponse.errorResponse(
-                    description="Student not found.",
-                    status=status.HTTP_404_NOT_FOUND,
-                )
+        return CustomResponse.successResponse(
+            data=data,
+            total=len(data),
+            description="Banners fetched successfully.",
+        )
 
-            banners = SchoolBanner.objects.filter(
-                Q(branch__isnull=True) | Q(branch_id=student.branch_id),
-                school_id=student.school_id,
-                is_active=True,
-            ).order_by(
-                "-created_at",
-            )
 
-            data = [
-                {
-                    "id": str(banner.id),
-                    "image": banner.image,
-                }
-                for banner in banners
-            ]
-
-            return CustomResponse.successResponse(
-                data=data,
-                total=len(data),
-                description="Banners fetched successfully.",
-            )
-
-        except Exception as e:
-
-            application_logger.exception(
-                "app_banner_list_failed",
-                user_id=str(request.user.id),
-                student_id=student_id,
-                error=str(e),
-            )
-
-            return CustomResponse.errorResponse(
-                description="Unable to fetch banners.",
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
