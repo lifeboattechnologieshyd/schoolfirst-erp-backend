@@ -3895,7 +3895,6 @@ class StudentFeeAssignmentListAPIView(APIView):
 
 
 
-
 PENDING_FEE_STATUSES = [
     StudentFee.Status.PENDING,
     StudentFee.Status.PARTIAL,
@@ -4214,6 +4213,38 @@ class StudentFeeListAPIView(APIView):
             schedules = build_installment_schedules(page)
 
             # -------------------------------------------------
+            # Student-wise totals for the students on this page
+            # (ALL of each student's fees in this school, 1 query)
+            # -------------------------------------------------
+
+            student_totals = {
+                row["student_id"]: {
+                    "total_fee": row["total_fee"],
+                    "total_paid": row["total_paid"],
+                    "total_pending": row["total_pending"],
+                    "pending_fee_count": row["pending_fee_count"],
+                }
+                for row in (
+                    StudentFee.objects
+                    .filter(
+                        school=school,
+                        student_id__in={fee.student_id for fee in page},
+                    )
+                    .values("student_id")
+                    .annotate(
+                        total_fee=Coalesce(Sum("total_amount"), zero),
+                        total_paid=Coalesce(Sum("paid_amount"), zero),
+                        total_pending=Coalesce(
+                            Sum(balance_expression, filter=Q(status__in=PENDING_FEE_STATUSES)),
+                            zero,
+                        ),
+                        pending_fee_count=Count("id", filter=Q(status__in=PENDING_FEE_STATUSES)),
+                    )
+                    .order_by()
+                )
+            }
+
+            # -------------------------------------------------
             # Response
             # -------------------------------------------------
 
@@ -4265,6 +4296,11 @@ class StudentFeeListAPIView(APIView):
                                 if fee.student.section
                                 else None
                             ),
+                            # this student's totals across ALL their fees
+                            "total_fee": student_totals.get(fee.student_id, {}).get("total_fee", Decimal("0.00")),
+                            "total_paid": student_totals.get(fee.student_id, {}).get("total_paid", Decimal("0.00")),
+                            "total_pending": student_totals.get(fee.student_id, {}).get("total_pending", Decimal("0.00")),
+                            "pending_fee_count": student_totals.get(fee.student_id, {}).get("pending_fee_count", 0),
                         },
 
                         "fee_template": (
@@ -4378,6 +4414,7 @@ class StudentFeeListAPIView(APIView):
                 description="Unable to fetch student fees.",
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
 
 
 class StudentFeeDetailAPIView(APIView):
