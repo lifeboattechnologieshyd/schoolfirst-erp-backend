@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "61e9e3f2-c64e-45ec-8048-834caa06a022",
+    "_postman_id": "bd320035-a415-4515-956e-c8f8a1191de9",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -7359,6 +7359,16 @@
                   "disabled": true
                 },
                 {
+                  "key": "trend_start_date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                },
+                {
+                  "key": "trend_end_date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                },
+                {
                   "key": "student_id",
                   "value": "{{kidId}}",
                   "disabled": true
@@ -7376,16 +7386,6 @@
                 {
                   "key": "branch_id",
                   "value": "{{branchId}}",
-                  "disabled": true
-                },
-                {
-                  "key": "trend_start_date",
-                  "value": "2026-11-26",
-                  "disabled": true
-                },
-                {
-                  "key": "trend_end_date",
-                  "value": "2026-11-26",
                   "disabled": true
                 },
                 {
