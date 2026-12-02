@@ -396,6 +396,7 @@ class CalendarEventListAPIView(APIView):
         )
 
         return CustomResponse.successResponse(
+            total_count=len(data),
             description="Calendar events fetched successfully.",
             data=data,
         )
