@@ -3895,6 +3895,9 @@ class StudentFeeAssignmentListAPIView(APIView):
 
 
 
+
+
+
 PENDING_FEE_STATUSES = [
     StudentFee.Status.PENDING,
     StudentFee.Status.PARTIAL,
@@ -4414,6 +4417,7 @@ class StudentFeeListAPIView(APIView):
                 description="Unable to fetch student fees.",
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
 
 
 
