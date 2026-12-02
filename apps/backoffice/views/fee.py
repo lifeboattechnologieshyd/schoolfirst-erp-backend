@@ -1,7 +1,8 @@
 import uuid
 from decimal import Decimal
 
-from django.db.models import Q, Sum, OuterRef, Exists
+from django.db.models import Q, Sum, OuterRef, Exists, Count, F, ExpressionWrapper, DecimalField, Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 from rest_framework import status
@@ -3893,122 +3894,6 @@ class StudentFeeAssignmentListAPIView(APIView):
         )
 
 
-def build_installment_schedules(fees):
-    """
-    For the fees on this page, returns:
-        {(fee_template_id, fee_type_id): {"plan": {...}, "installments": [...]}}
-    using ONE query for plans and ONE for installment items.
-    Templates linked to 0 or 2+ active plans get no schedule.
-    """
-
-    template_ids = {fee.fee_template_id for fee in fees if fee.fee_template_id}
-
-    if not template_ids:
-        return {}
-
-    # template -> active plans
-    plans_by_template = {}
-
-    for mapping in FeeTemplateCollectionPlan.objects.select_related(
-        "collection_plan",
-    ).filter(
-        fee_template_id__in=template_ids,
-        collection_plan__is_active=True,
-        collection_plan__is_deleted=False,
-    ):
-        plans_by_template.setdefault(mapping.fee_template_id, []).append(
-            mapping.collection_plan
-        )
-
-    single_plan_by_template = {
-        template_id: plans[0]
-        for template_id, plans in plans_by_template.items()
-        if len(plans) == 1
-    }
-
-    if not single_plan_by_template:
-        return {}
-
-    items = FeeInstallmentItem.objects.select_related(
-        "installment",
-        "fee_template_item",
-    ).filter(
-        installment__collection_plan_id__in=[
-            plan.id for plan in single_plan_by_template.values()
-        ],
-        installment__is_deleted=False,
-        fee_template_item__fee_template_id__in=single_plan_by_template.keys(),
-        fee_template_item__is_deleted=False,
-    ).order_by(
-        "installment__order",
-        "installment__due_date",
-    )
-
-    schedules = {}
-
-    for item in items:
-
-        template_id = item.fee_template_item.fee_template_id
-        plan = single_plan_by_template.get(template_id)
-
-        # only installments of THIS template's plan
-        if plan is None or item.installment.collection_plan_id != plan.id:
-            continue
-
-        key = (template_id, item.fee_template_item.fee_type_id)
-
-        schedule = schedules.setdefault(
-            key,
-            {
-                "plan": {
-                    "id": str(plan.id),
-                    "name": plan.name,
-                    "plan_type": plan.plan_type,
-                },
-                "installments": [],
-            },
-        )
-
-        schedule["installments"].append(
-            {
-                "id": str(item.installment.id),
-                "name": item.installment.name,
-                "due_date": item.installment.due_date,
-                "amount": item.amount,
-            }
-        )
-
-    return schedules
-
-
-def apply_payments_to_schedule(installments, covered_amount):
-    """
-    Marks each installment PAID / PARTIAL / PENDING using the running total,
-    and returns (installments_with_status, next_due_date).
-    """
-
-    running_total = Decimal("0.00")
-    next_due_date = None
-    result = []
-
-    for installment in installments:
-
-        start = running_total
-        running_total += installment["amount"]
-
-        if covered_amount >= running_total:
-            installment_status = "PAID"
-        elif covered_amount > start:
-            installment_status = "PARTIAL"
-        else:
-            installment_status = "PENDING"
-
-        if installment_status != "PAID" and next_due_date is None:
-            next_due_date = installment["due_date"]
-
-        result.append({**installment, "status": installment_status})
-
-    return result, next_due_date
 
 
 PENDING_FEE_STATUSES = [
