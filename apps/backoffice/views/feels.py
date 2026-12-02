@@ -27,7 +27,8 @@ class FeelsListAPIView(APIView):
                 queryset = queryset.filter(
                     Q(title__icontains=search) |
                     Q(description__icontains=search) |
-                    Q(category__icontains=search)
+                    Q(category__icontains=search)|
+                    Q(serial_number__icontains=search)
                 )
 
             if category:
