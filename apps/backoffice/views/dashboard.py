@@ -444,10 +444,11 @@ def build_birthdays(school, today):
 
 
 def build_upcoming_events(school, today):
+    # upcoming OR currently running (a multi-day holiday that started earlier)
     events = CalendarEvent.objects.filter(
+        Q(event_date__gte=today) | Q(end_date__gte=today),
         school=school,
         status=CalendarEvent.Status.ACTIVE,
-        event_date__gte=today,
     ).order_by(
         "event_date",
         "start_time",
@@ -459,10 +460,12 @@ def build_upcoming_events(school, today):
             "title": event.title,
             "event_type": event.event_type,
             "event_date": event.event_date,
+            "end_date": event.end_date,
             "start_time": event.start_time.strftime("%H:%M") if event.start_time else None,
             "end_time": event.end_time.strftime("%H:%M") if event.end_time else None,
             "is_all_day": event.is_all_day,
-            "days_until": (event.event_date - today).days,
+            # 0 while the event is running
+            "days_until": max((event.event_date - today).days, 0),
             "color": event.color,
             "icon": event.icon,
         }

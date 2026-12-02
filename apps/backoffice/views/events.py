@@ -9,7 +9,8 @@ from apps.calendar.models import CalendarEventTarget, CalendarEvent, AcademicCal
 from apps.school.models.school import AcademicYear, Branch, Grade, Section, Student, Staff
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
-from shared.utils.calendar import weekend_rule_applies, parse_event_date, validate_event_date, build_event_targets
+from shared.utils.calendar import weekend_rule_applies, parse_event_date, validate_event_date, build_event_targets, \
+    filter_events_on_date, filter_events_in_range
 from shared.utils.logger import application_logger, audit_logger
 
 
@@ -292,9 +293,28 @@ class CalendarEventListAPIView(APIView):
 
         if event_date:
 
-            events = events.filter(
-                event_date=event_date
+            parsed_event_date = parse_event_date(event_date)
+
+            if parsed_event_date is None:
+                return CustomResponse.errorResponse(
+                    description="Invalid event_date. Use YYYY-MM-DD format."
+                )
+
+            events = filter_events_on_date(events, parsed_event_date)
+
+        parsed_from_date = parse_event_date(from_date) if from_date else None
+        parsed_to_date = parse_event_date(to_date) if to_date else None
+
+        if (from_date and parsed_from_date is None) or (to_date and parsed_to_date is None):
+            return CustomResponse.errorResponse(
+                description="Invalid from_date / to_date. Use YYYY-MM-DD format."
             )
+
+        events = filter_events_in_range(
+            events,
+            parsed_from_date,
+            parsed_to_date,
+        )
 
         if from_date:
 
@@ -393,6 +413,7 @@ class CalendarEventListAPIView(APIView):
                 "description": event.description,
                 "event_type": event.event_type,
                 "event_date": event.event_date,
+                "end_date": event.end_date,
                 "start_time": event.start_time,
                 "end_time": event.end_time,
                 "is_all_day": event.is_all_day,
@@ -507,6 +528,30 @@ class UpdateCalendarEventAPIView(APIView):
             return CustomResponse.errorResponse(
                 description="Invalid event date. Use YYYY-MM-DD format."
             )
+        if "end_date" in request.data:
+            end_date = request.data.get("end_date") or None
+        else:
+            end_date = event.end_date
+
+        if end_date:
+
+            end_date = parse_event_date(end_date)
+
+            if end_date is None:
+                return CustomResponse.errorResponse(
+                    description="Invalid end date. Use YYYY-MM-DD format."
+                )
+
+            if end_date == event_date:
+                end_date = None
+
+            # A multi-day holiday changed to another type -> becomes single day
+        if end_date and event_type != CalendarEvent.EventType.HOLIDAY:
+            if "end_date" in request.data:
+                return CustomResponse.errorResponse(
+                    description="Only holidays can span more than one day."
+                )
+            end_date = None
 
         # ----------------------------------------------------
         # Validate event date
@@ -521,6 +566,8 @@ class UpdateCalendarEventAPIView(APIView):
             event_date=event_date,
             event_type=event_type,
             exclude_event_id=event.id,
+            end_date=end_date,
+
         )
 
         if error:
@@ -546,6 +593,8 @@ class UpdateCalendarEventAPIView(APIView):
         event.event_type = event_type
 
         event.event_date = event_date
+
+        event.end_date = end_date
 
         event.start_time = request.data.get(
             "start_time",

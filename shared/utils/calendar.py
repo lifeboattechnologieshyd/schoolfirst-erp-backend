@@ -1,5 +1,7 @@
 from datetime import date
 
+from django.db.models import Q
+
 from apps.calendar.models import CalendarEvent, CalendarEventTarget, AcademicCalendarWeekendRule
 from apps.school.models.school import Staff, Student, Section, Grade, Branch
 
@@ -163,10 +165,10 @@ def weekend_rule_applies(rule, date_value):
 def is_working_day(calendar, date_value):
     """
     A date is a working day when:
-
     - It is inside the term date range
-    - It does not have an active HOLIDAY event
+    - No active HOLIDAY covers it (single-day or multi-day)
     - No weekend rule applies
+    An event on a holiday does NOT make it a working day.
     """
 
     if not (
@@ -176,11 +178,13 @@ def is_working_day(calendar, date_value):
     ):
         return False
 
-    holiday_exists = CalendarEvent.objects.filter(
-        calendar=calendar,
-        event_date=date_value,
-        event_type=CalendarEvent.EventType.HOLIDAY,
-        status=CalendarEvent.Status.ACTIVE,
+    holiday_exists = filter_events_on_date(
+        CalendarEvent.objects.filter(
+            calendar=calendar,
+            event_type=CalendarEvent.EventType.HOLIDAY,
+            status=CalendarEvent.Status.ACTIVE,
+        ),
+        date_value,
     ).exists()
 
     if holiday_exists:
@@ -203,64 +207,62 @@ def is_working_day(calendar, date_value):
 
 
 
+
+
 def validate_event_date(
     calendar,
     event_date,
     event_type,
+    end_date=None,
     exclude_event_id=None,
 ):
     """
-    Validate whether an event can be created/updated
-    on the given date.
+    Validate whether an event can be created/updated on the given dates.
 
     Rules:
+    1. Start and end date must be inside the academic term.
+    2. Only HOLIDAY can have an end_date (span more than one day).
+    3. HOLIDAY can be created on any date inside the term.
+    4. Other events CAN be on a holiday, but not on an applicable weekend rule.
 
-    1. Event date must be inside the academic term.
-    2. HOLIDAY can be created on any date inside the term.
-    3. Non-holiday events cannot be created on:
-       - an active holiday
-       - an applicable weekend rule
+    exclude_event_id is kept for backward compatibility (no longer needed).
     """
 
+    last_date = end_date or event_date
+
     # --------------------------------------------------------
-    # Validate term date
+    # Range order
+    # --------------------------------------------------------
+
+    if last_date < event_date:
+        return "End date cannot be before the start date."
+
+    # --------------------------------------------------------
+    # Only holidays span multiple days
+    # --------------------------------------------------------
+
+    if end_date and event_type != CalendarEvent.EventType.HOLIDAY:
+        return "Only holidays can span more than one day."
+
+    # --------------------------------------------------------
+    # Term range
     # --------------------------------------------------------
 
     if not (
-        calendar.term.start_date
-        <= event_date
-        <= calendar.term.end_date
+        calendar.term.start_date <= event_date
+        and last_date <= calendar.term.end_date
     ):
-        return "Event date must be within the academic term."
+        return "Event dates must be within the academic term."
 
     # --------------------------------------------------------
-    # Holiday events are allowed on any date in the term
+    # Holidays: allowed on any date in the term
     # --------------------------------------------------------
 
     if event_type == CalendarEvent.EventType.HOLIDAY:
         return None
 
     # --------------------------------------------------------
-    # Check active holiday
-    # --------------------------------------------------------
-
-    holidays = CalendarEvent.objects.filter(
-        calendar=calendar,
-        event_date=event_date,
-        event_type=CalendarEvent.EventType.HOLIDAY,
-        status=CalendarEvent.Status.ACTIVE,
-    )
-
-    if exclude_event_id:
-        holidays = holidays.exclude(
-            id=exclude_event_id,
-        )
-
-    if holidays.exists():
-        return "Cannot create an event on a holiday."
-
-    # --------------------------------------------------------
-    # Check weekend rules
+    # Other events: allowed on holidays, blocked on weekends
     # --------------------------------------------------------
 
     rules = AcademicCalendarWeekendRule.objects.filter(
@@ -273,6 +275,7 @@ def validate_event_date(
             return "Cannot create an event on a weekend."
 
     return None
+
 
 
 def parse_event_date(event_date):
@@ -452,3 +455,31 @@ def build_event_targets(
 
     return targets
 
+
+def filter_events_on_date(events, date_value):
+    """
+    Events active on date_value:
+    a single-day event on that date, or a multi-day event covering it.
+    """
+    return events.filter(
+        Q(event_date=date_value, end_date__isnull=True)
+        | Q(event_date__lte=date_value, end_date__gte=date_value)
+    )
+
+
+def filter_events_in_range(events, from_date=None, to_date=None):
+    """
+    Events that overlap from_date..to_date (either side optional).
+    Overlap = starts on/before the range end AND ends on/after the range start.
+    A single-day event "ends" on its event_date.
+    """
+    if to_date:
+        events = events.filter(event_date__lte=to_date)
+
+    if from_date:
+        events = events.filter(
+            Q(end_date__gte=from_date)
+            | Q(end_date__isnull=True, event_date__gte=from_date)
+        )
+
+    return events
