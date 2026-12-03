@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "a4652a61-ce51-4b1b-8f01-8d611a9dbf8e",
+    "_postman_id": "8e55f639-bb66-4899-8045-5fb5247658eb",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -8878,6 +8878,82 @@
               ]
             },
             "description": "View: CurriculumLessonDeleteAPIView (apps.backoffice.views.curriculum)\nPermission: curriculum.lesson.delete\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Download Curriculum Lesson Template [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/curriculum/lessons/template/download",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "curriculum",
+                "lessons",
+                "template",
+                "download"
+              ]
+            },
+            "description": "View: DownloadCurriculumLessonTemplateAPIView (apps.backoffice.views.curriculum)\nPermission: curriculum.lesson.create\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Bulk Upload Curriculum Lesson [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/curriculum/lessons/bulk/upload?subject_id={{subjectId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "curriculum",
+                "lessons",
+                "bulk",
+                "upload"
+              ],
+              "query": [
+                {
+                  "key": "subject_id",
+                  "value": "{{subjectId}}",
+                  "disabled": false
+                }
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": ""
+                },
+                {
+                  "key": "subject_id",
+                  "value": "{{subjectId}}",
+                  "type": "text"
+                }
+              ]
+            },
+            "description": "View: BulkUploadCurriculumLessonAPIView (apps.backoffice.views.curriculum)\nPermission: curriculum.lesson.create\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {

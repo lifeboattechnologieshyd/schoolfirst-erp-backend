@@ -24,7 +24,8 @@ from apps.backoffice.views.curriculum import CurriculumListAPIView, CurriculumCr
     CurriculumLessonListAPIView, CurriculumLessonCreateAPIView, CurriculumLessonUpdateAPIView, \
     CurriculumLessonDeleteAPIView, CurriculumLessonPageListAPIView, CurriculumLessonPageCreateAPIView, \
     CurriculumLessonPageUpdateAPIView, CurriculumLessonPageDeleteAPIView, CurriculumPageContentListAPIView, \
-    CurriculumPageContentCreateAPIView, CurriculumPageContentUpdateAPIView, CurriculumPageContentDeleteAPIView
+    CurriculumPageContentCreateAPIView, CurriculumPageContentUpdateAPIView, CurriculumPageContentDeleteAPIView, \
+    DownloadCurriculumLessonTemplateAPIView, BulkUploadCurriculumLessonAPIView
 from apps.backoffice.views.dashboard import SchoolDashboardAPIView, HomeworkDashboardAPIView
 from apps.backoffice.views.edutainment import  \
     FeedCategoryDetailAPIView, DIYMaterialsAPIView, DIYStepsAPIView, \
@@ -844,6 +845,8 @@ urlpatterns = [
     path("curriculum/lessons/create", CurriculumLessonCreateAPIView.as_view()),
     path("curriculum/lessons/<uuid:lesson_id>/update", CurriculumLessonUpdateAPIView.as_view()),
     path("curriculum/lessons/<uuid:lesson_id>/delete", CurriculumLessonDeleteAPIView.as_view()),
+    path("curriculum/lessons/template/download",DownloadCurriculumLessonTemplateAPIView.as_view()),
+    path("curriculum/lessons/bulk/upload",BulkUploadCurriculumLessonAPIView.as_view()),
 
     # Lesson Pages
     path("curriculum/lessons/<uuid:lesson_id>/pages", CurriculumLessonPageListAPIView.as_view()),

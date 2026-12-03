@@ -1,5 +1,12 @@
 import uuid
+from io import BytesIO
 
+from django.conf import settings
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
+from openpyxl import load_workbook, Workbook
+from openpyxl.styles import Font, Alignment, PatternFill
+from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -15,7 +22,7 @@ from shared.utils.logger import application_logger
 import logging
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Max
 from django.shortcuts import get_object_or_404
 
 from rest_framework.views import APIView
@@ -1640,4 +1647,434 @@ class CurriculumPageContentDeleteAPIView(APIView):
             )
             return CustomResponse.errorResponse(
                 description="Unable to delete page content."
+            )
+
+
+
+LESSON_TEMPLATE_PATH = "templates/curriculum_lesson_template.xlsx"
+LESSON_TEMPLATE_FILE_NAME = "curriculum_lesson_template.xlsx"
+
+LESSON_TEMPLATE_HEADERS = [
+    "title*",
+    "description",
+    "thumbnail_image",
+    "estimated_duration_minutes",
+    "serial_number",
+    "status",
+]
+
+LESSON_UPLOAD_MAX_ROWS = 500
+LESSON_UPLOAD_MAX_FILE_SIZE = 5 * 1024 * 1024   # 5 MB
+
+
+def _cell_text(value):
+    """Excel cell -> clean string ('' for empty)."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def _optional_positive_int(value, field_name):
+    """Returns (int_or_None, error_or_None)."""
+    text = _cell_text(value)
+    if not text:
+        return None, None
+    try:
+        number = int(float(text))
+    except (TypeError, ValueError):
+        return None, f"{field_name} must be a whole number."
+    if number < 0:
+        return None, f"{field_name} cannot be negative."
+    return number, None
+
+
+# ==========================================================
+# TEMPLATE DOWNLOAD
+# GET curriculum/lessons/template
+# ==========================================================
+
+class DownloadCurriculumLessonTemplateAPIView(APIView):
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "curriculum.lesson.create"
+
+    def get(self, request):
+
+        application_logger.info(
+            "curriculum_lesson_template_download_started",
+            requested_by=str(request.user.id),
+        )
+
+        try:
+
+            workbook = Workbook()
+
+            # ---------------- Lessons sheet ----------------
+
+            sheet = workbook.active
+            sheet.title = "Lessons"
+
+            header_fill = PatternFill("solid", fgColor="1F4E78")
+
+            for column_number, header in enumerate(LESSON_TEMPLATE_HEADERS, start=1):
+                cell = sheet.cell(row=1, column=column_number, value=header)
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = header_fill
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+            sample_rows = [
+                ["Counting 1 to 10", "Learn to count objects from 1 to 10", "", 20, 1, "DRAFT"],
+                ["Shapes around us", "Identify circles, squares and triangles", "", 25, 2, "PUBLISHED"],
+            ]
+
+            for row_number, row in enumerate(sample_rows, start=2):
+                for column_number, value in enumerate(row, start=1):
+                    sheet.cell(row=row_number, column=column_number, value=value)
+
+            widths = [32, 50, 40, 28, 16, 14]
+            for column_number, width in enumerate(widths, start=1):
+                sheet.column_dimensions[
+                    sheet.cell(row=1, column=column_number).column_letter
+                ].width = width
+
+            sheet.freeze_panes = "A2"
+
+            # ---------------- Instructions sheet ----------------
+
+            guide = workbook.create_sheet("Instructions")
+
+            instructions = [
+                ("Column", "Rules"),
+                ("title*", "Required. Max 200 characters. Must be unique within the subject."),
+                ("description", "Optional."),
+                ("thumbnail_image", "Optional. Image URL/path, max 500 characters."),
+                ("estimated_duration_minutes", "Optional whole number (minutes). Default 0."),
+                ("serial_number", "Optional whole number. Empty = added after the last lesson."),
+                ("status", "Optional: DRAFT, PUBLISHED or ARCHIVED. Default DRAFT."),
+                ("", ""),
+                ("Notes", "Delete the 2 sample rows before uploading."),
+                ("", f"Max {LESSON_UPLOAD_MAX_ROWS} lessons per file. The subject is chosen in the upload screen."),
+            ]
+
+            for row_number, (column_name, rule) in enumerate(instructions, start=1):
+                guide.cell(row=row_number, column=1, value=column_name)
+                guide.cell(row=row_number, column=2, value=rule)
+
+            guide["A1"].font = Font(bold=True)
+            guide["B1"].font = Font(bold=True)
+            guide.column_dimensions["A"].width = 30
+            guide.column_dimensions["B"].width = 80
+
+            # ---------------- Save to storage (S3) ----------------
+
+            excel_file = BytesIO()
+            workbook.save(excel_file)
+
+            if default_storage.exists(LESSON_TEMPLATE_PATH):
+                default_storage.delete(LESSON_TEMPLATE_PATH)
+
+            file_path = default_storage.save(
+                LESSON_TEMPLATE_PATH,
+                ContentFile(excel_file.getvalue()),
+            )
+
+            file_url = settings.MEDIA_URL + file_path
+
+        except Exception as e:
+
+            application_logger.exception(
+                "curriculum_lesson_template_download_failed",
+                requested_by=str(request.user.id),
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to generate lesson template.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return CustomResponse.successResponse(
+            description="Lesson template generated successfully.",
+            data={
+                "file_url": file_url,
+                "file_path": file_path,
+                "file_name": LESSON_TEMPLATE_FILE_NAME,
+            },
+        )
+
+
+# ==========================================================
+# BULK UPLOAD
+# POST curriculum/lessons/bulk-upload?subject_id=<uuid>
+# multipart/form-data: file=<.xlsx>
+# ==========================================================
+
+class BulkUploadCurriculumLessonAPIView(APIView):
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "curriculum.lesson.create"
+
+    def post(self, request):
+
+        subject_id = request.query_params.get("subject_id") or request.data.get("subject_id")
+        upload = request.FILES.get("file")
+
+        application_logger.info(
+            "curriculum_lesson_bulk_upload_started",
+            requested_by=str(request.user.id),
+            subject_id=subject_id,
+            file_name=upload.name if upload else None,
+        )
+
+        try:
+
+            # --------------------------------------------------
+            # Subject (grade comes from the subject)
+            # --------------------------------------------------
+
+            if not subject_id:
+                return CustomResponse.errorResponse(
+                    description="subject_id is required."
+                )
+
+            try:
+                subject_uuid = uuid.UUID(str(subject_id))
+            except (ValueError, TypeError, AttributeError):
+                return CustomResponse.errorResponse(
+                    description="Invalid subject_id."
+                )
+
+            subject = CurriculumSubject.objects.select_related(
+                "grade",
+            ).filter(
+                id=subject_uuid,
+                is_deleted=False,
+            ).first()
+
+            if subject is None:
+                return CustomResponse.errorResponse(
+                    description="Subject not found."
+                )
+
+            # --------------------------------------------------
+            # File checks
+            # --------------------------------------------------
+
+            if upload is None:
+                return CustomResponse.errorResponse(
+                    description="Please upload an Excel file (file)."
+                )
+
+            if not upload.name.lower().endswith(".xlsx"):
+                return CustomResponse.errorResponse(
+                    description="Only .xlsx files are supported. Use the downloaded template."
+                )
+
+            if upload.size > LESSON_UPLOAD_MAX_FILE_SIZE:
+                return CustomResponse.errorResponse(
+                    description="File is too large. Maximum size is 5 MB."
+                )
+
+            try:
+                workbook = load_workbook(upload, read_only=True, data_only=True)
+            except Exception:
+                return CustomResponse.errorResponse(
+                    description="Could not read the file. Please upload a valid .xlsx file."
+                )
+
+            sheet = workbook["Lessons"] if "Lessons" in workbook.sheetnames else workbook.worksheets[0]
+
+            rows = list(sheet.iter_rows(values_only=True))
+
+            if not rows:
+                return CustomResponse.errorResponse(
+                    description="The file is empty."
+                )
+
+            # --------------------------------------------------
+            # Header check
+            # --------------------------------------------------
+
+            header = [_cell_text(value).lower() for value in rows[0]]
+            expected = [name.lower() for name in LESSON_TEMPLATE_HEADERS]
+
+            if header[: len(expected)] != expected:
+                return CustomResponse.errorResponse(
+                    description="Columns do not match the template. Please download the latest template.",
+                    data={"expected_columns": LESSON_TEMPLATE_HEADERS},
+                )
+
+            data_rows = [
+                (row_number, row)
+                for row_number, row in enumerate(rows[1:], start=2)
+                if any(_cell_text(value) for value in row)
+            ]
+
+            if not data_rows:
+                return CustomResponse.errorResponse(
+                    description="No lessons found in the file."
+                )
+
+            if len(data_rows) > LESSON_UPLOAD_MAX_ROWS:
+                return CustomResponse.errorResponse(
+                    description=f"Too many rows. Maximum {LESSON_UPLOAD_MAX_ROWS} lessons per file."
+                )
+
+            # --------------------------------------------------
+            # Existing titles in this subject (case-insensitive)
+            # --------------------------------------------------
+
+            existing_titles = {
+                title.lower()
+                for title in CurriculumLesson.objects.filter(
+                    subject=subject,
+                    is_deleted=False,
+                ).values_list("title", flat=True)
+            }
+
+            next_serial = (
+                CurriculumLesson.objects.filter(
+                    subject=subject,
+                    is_deleted=False,
+                ).aggregate(
+                    max_serial=Max("serial_number"),
+                )["max_serial"]
+                or 0
+            ) + 1
+
+            # --------------------------------------------------
+            # Validate every row
+            # --------------------------------------------------
+
+            valid_lessons = []
+            failed_rows = []
+            seen_titles = set()
+
+            for row_number, row in data_rows:
+
+                row = list(row) + [None] * (len(LESSON_TEMPLATE_HEADERS) - len(row))
+
+                title = _cell_text(row[0])
+                description = _cell_text(row[1]) or None
+                thumbnail_image = _cell_text(row[2]) or None
+                lesson_status = (_cell_text(row[5]) or CurriculumLesson.Status.DRAFT).upper()
+
+                errors = []
+
+                if not title:
+                    errors.append("title is required.")
+                elif len(title) > 200:
+                    errors.append("title must be at most 200 characters.")
+                elif title.lower() in existing_titles:
+                    errors.append("A lesson with this title already exists in this subject.")
+                elif title.lower() in seen_titles:
+                    errors.append("Duplicate title in this file.")
+
+                if thumbnail_image and len(thumbnail_image) > 500:
+                    errors.append("thumbnail_image must be at most 500 characters.")
+
+                estimated_duration, error = _optional_positive_int(row[3], "estimated_duration_minutes")
+                if error:
+                    errors.append(error)
+
+                serial_number, error = _optional_positive_int(row[4], "serial_number")
+                if error:
+                    errors.append(error)
+
+                if lesson_status not in CurriculumLesson.Status.values:
+                    errors.append("status must be DRAFT, PUBLISHED or ARCHIVED.")
+
+                if errors:
+                    failed_rows.append(
+                        {
+                            "row": row_number,
+                            "title": title or None,
+                            "errors": errors,
+                        }
+                    )
+                    continue
+
+                seen_titles.add(title.lower())
+
+                if serial_number is None:
+                    serial_number = next_serial
+                    next_serial += 1
+
+                valid_lessons.append(
+                    CurriculumLesson(
+                        subject=subject,
+                        grade=subject.grade,
+                        title=title,
+                        description=description,
+                        thumbnail_image=thumbnail_image,
+                        estimated_duration=estimated_duration or 0,
+                        total_pages=0,
+                        serial_number=serial_number,
+                        status=lesson_status,
+                        is_active=True,
+                    )
+                )
+
+            # --------------------------------------------------
+            # Save valid rows + refresh subject.total_lessons
+            # --------------------------------------------------
+
+            with transaction.atomic():
+
+                if valid_lessons:
+                    CurriculumLesson.objects.bulk_create(valid_lessons)
+
+                subject.total_lessons = CurriculumLesson.objects.filter(
+                    subject=subject,
+                    is_deleted=False,
+                ).count()
+
+                subject.save(update_fields=["total_lessons"])
+
+            application_logger.info(
+                "curriculum_lesson_bulk_upload_completed",
+                requested_by=str(request.user.id),
+                subject_id=str(subject.id),
+                total_rows=len(data_rows),
+                created=len(valid_lessons),
+                failed=len(failed_rows),
+            )
+
+            if not valid_lessons:
+                description = "No lessons were created. Please fix the errors and upload again."
+            elif failed_rows:
+                description = f"{len(valid_lessons)} lessons created; {len(failed_rows)} rows have errors."
+            else:
+                description = f"{len(valid_lessons)} lessons created successfully."
+
+            return CustomResponse.successResponse(
+                description=description,
+                data={
+                    "subject": {
+                        "id": str(subject.id),
+                        "name": subject.name,
+                        "grade": subject.grade.name if subject.grade else None,
+                        "total_lessons": subject.total_lessons,
+                    },
+                    "total_rows": len(data_rows),
+                    "created_count": len(valid_lessons),
+                    "failed_count": len(failed_rows),
+                    "failed_rows": failed_rows,
+                },
+            )
+
+        except Exception as e:
+
+            application_logger.exception(
+                "curriculum_lesson_bulk_upload_failed",
+                requested_by=str(request.user.id),
+                subject_id=subject_id,
+                error=str(e),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to upload lessons.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
