@@ -21,8 +21,7 @@ class FeelsLISTAPIView(APIView):
             category = request.query_params.get("category")
 
             feels = Feels.objects.all().order_by(
-                "-score",
-                "serial_number",
+                "-created_at",
             )
 
             if search:
