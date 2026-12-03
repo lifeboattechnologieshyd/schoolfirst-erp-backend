@@ -1,3 +1,5 @@
+from datetime import date
+
 from django.db import transaction
 from django.db.models import Q
 from rest_framework.permissions import IsAuthenticated
@@ -6,10 +8,37 @@ from rest_framework.views import APIView
 from apps.calendar.models import CalendarEvent, CalendarEventTarget
 from apps.homework.models import Homework, HomeworkSubmission, HomeworkSection, HomeworkAttachment
 from apps.school.models.school import Staff, Section, Branch, Subject, Grade, AcademicYear, Student
+from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse
 from shared.permissions import HasPermission
 from shared.utils.calendar import create_calendar_event
 from shared.utils.logger import application_logger
+
+
+
+def _invalid_section_message(invalid_sections, grade, branch):
+    """Human message for sections that can't be used with this grade/branch."""
+
+    reasons = []
+
+    for section in invalid_sections:
+
+        if section.grade_id != grade.id:
+            reasons.append(
+                f"{section.name} belongs to {section.grade.name}, not {grade.name}"
+            )
+        elif branch is None and section.branch_id:
+            reasons.append(
+                f"{section.name} belongs to branch '{section.branch.name}' - select that branch"
+            )
+        elif branch is not None and section.branch_id != branch.id:
+            reasons.append(
+                f"{section.name} is not in branch '{branch.name}'"
+            )
+        else:
+            reasons.append(f"{section.name} cannot be used")
+
+    return "Invalid section(s): " + "; ".join(reasons) + "."
 
 
 class CreateHomeworkAPIView(APIView):
@@ -21,6 +50,7 @@ class CreateHomeworkAPIView(APIView):
     def post(self, request):
 
         school = request.school
+        data = request.data
 
         application_logger.info(
             "homework_create_started",
@@ -29,22 +59,18 @@ class CreateHomeworkAPIView(APIView):
         )
 
         if school is None:
-
-            application_logger.warning(
-                "homework_create_failed",
-                reason="school_not_found",
-                user_id=str(request.user.id),
-            )
-
             return CustomResponse.errorResponse(
                 description="School not found."
             )
+
+        # ------------------------------------------------------
+        # Required fields (teacher_id is NOT required any more)
+        # ------------------------------------------------------
 
         required_fields = [
             "academic_year_id",
             "grade_id",
             "subject_id",
-            "teacher_id",
             "section_ids",
             "title",
             "description",
@@ -53,8 +79,7 @@ class CreateHomeworkAPIView(APIView):
         ]
 
         for field in required_fields:
-
-            if request.data.get(field) in [None, "", []]:
+            if data.get(field) in [None, "", []]:
 
                 application_logger.warning(
                     "homework_create_failed",
@@ -66,158 +91,199 @@ class CreateHomeworkAPIView(APIView):
                 return CustomResponse.errorResponse(
                     description=f"{field} is required."
                 )
+
+        # ------------------------------------------------------
+        # UUID checks (bad value -> 400, not 500)
+        # ------------------------------------------------------
+
+        academic_year_uuid = parse_uuid(data.get("academic_year_id"))
+        grade_uuid = parse_uuid(data.get("grade_id"))
+        subject_uuid = parse_uuid(data.get("subject_id"))
+
+        if not academic_year_uuid or not grade_uuid or not subject_uuid:
+            return CustomResponse.errorResponse(
+                description="Invalid academic_year_id, grade_id or subject_id."
+            )
+
+        # ------------------------------------------------------
+        # Academic year / grade / subject
+        # ------------------------------------------------------
+
         academic_year = AcademicYear.objects.filter(
-            id=request.data.get("academic_year_id"),
+            id=academic_year_uuid,
             school=school,
         ).first()
 
         if academic_year is None:
-            application_logger.warning(
-                "homework_create_failed",
-                reason="academic_year_not_found",
-                academic_year_id=request.data.get("academic_year_id"),
-                school_id=str(school.id),
-            )
-
             return CustomResponse.errorResponse(
                 description="Academic year not found."
             )
 
         grade = Grade.objects.filter(
-            id=request.data.get("grade_id"),
+            id=grade_uuid,
             school=school,
             academic_year=academic_year,
         ).first()
 
         if grade is None:
-            application_logger.warning(
-                "homework_create_failed",
-                reason="grade_not_found",
-                grade_id=request.data.get("grade_id"),
-                school_id=str(school.id),
-            )
-
             return CustomResponse.errorResponse(
                 description="Grade not found."
             )
 
         subject = Subject.objects.filter(
-            id=request.data.get("subject_id"),
+            id=subject_uuid,
             school=school,
             academic_year=academic_year,
             status=Subject.Status.ACTIVE,
         ).first()
 
         if subject is None:
-            application_logger.warning(
-                "homework_create_failed",
-                reason="subject_not_found",
-                subject_id=request.data.get("subject_id"),
-                school_id=str(school.id),
-            )
-
             return CustomResponse.errorResponse(
                 description="Subject not found."
             )
 
+        # ------------------------------------------------------
+        # Teacher: from the token
+        # ------------------------------------------------------
+
         teacher = Staff.objects.filter(
-            id=request.data.get("teacher_id"),
+            user=request.user,
             school=school,
             status=Staff.Status.ACTIVE,
         ).first()
 
+        teacher_source = "logged_in_staff"
+
         if teacher is None:
-            application_logger.warning(
-                "homework_create_failed",
-                reason="teacher_not_found",
-                teacher_id=request.data.get("teacher_id"),
-                school_id=str(school.id),
-            )
 
-            return CustomResponse.errorResponse(
-                description="Teacher not found."
-            )
-        branch = None
+            # No staff profile for this login in this school
+            # (admin account) -> must choose the teacher
+            teacher_id = data.get("teacher_id")
 
-        branch_id = request.data.get("branch_id")
+            if not teacher_id:
 
-        if branch_id:
-
-            branch = Branch.objects.filter(
-                id=branch_id,
-                school=school,
-            ).first()
-
-            if branch is None:
                 application_logger.warning(
                     "homework_create_failed",
-                    reason="branch_not_found",
-                    branch_id=branch_id,
+                    reason="no_staff_profile_and_no_teacher_id",
+                    user_id=str(request.user.id),
                     school_id=str(school.id),
                 )
 
                 return CustomResponse.errorResponse(
+                    description=(
+                        "Your login is not linked to a staff profile in this school. "
+                        "Please select the teacher."
+                    )
+                )
+
+            teacher_uuid = parse_uuid(teacher_id)
+
+            if teacher_uuid is None:
+                return CustomResponse.errorResponse(
+                    description="Invalid teacher_id."
+                )
+
+            teacher = Staff.objects.filter(
+                id=teacher_uuid,
+                school=school,
+                status=Staff.Status.ACTIVE,
+            ).first()
+
+            if teacher is None:
+                return CustomResponse.errorResponse(
+                    description="Teacher not found."
+                )
+
+            teacher_source = "selected_by_admin"
+
+        # ------------------------------------------------------
+        # Branch (optional)
+        # ------------------------------------------------------
+
+        branch = None
+        branch_id = data.get("branch_id")
+
+        if branch_id:
+
+            branch_uuid = parse_uuid(branch_id)
+
+            if branch_uuid is None:
+                return CustomResponse.errorResponse(
+                    description="Invalid branch_id."
+                )
+
+            branch = Branch.objects.filter(
+                id=branch_uuid,
+                school=school,
+            ).first()
+
+            if branch is None:
+                return CustomResponse.errorResponse(
                     description="Branch not found."
                 )
 
-        section_ids = request.data.get("section_ids")
+        # ------------------------------------------------------
+        # Sections (one homework for many sections)
+        # ------------------------------------------------------
+
+        section_ids = data.get("section_ids")
 
         if not isinstance(section_ids, list):
-            application_logger.warning(
-                "homework_create_failed",
-                reason="invalid_section_ids",
-                school_id=str(school.id),
-            )
-
             return CustomResponse.errorResponse(
                 description="section_ids must be a list."
             )
 
-        section_ids = list(set(section_ids))
+        section_uuids = []
+
+        for section_id in dict.fromkeys(str(value) for value in section_ids):
+            section_uuid = parse_uuid(section_id)
+            if section_uuid is None:
+                return CustomResponse.errorResponse(
+                    description=f"Invalid section id: {section_id}."
+                )
+            section_uuids.append(section_uuid)
 
         sections = Section.objects.filter(
-            id__in=section_ids,
+            id__in=section_uuids,
             grade=grade,
         )
 
         if branch:
-            sections = sections.filter(
-                branch=branch,
-            )
+            sections = sections.filter(branch=branch)
         else:
-            sections = sections.filter(
-                branch__isnull=True,
-            )
+            sections = sections.filter(branch__isnull=True)
 
-        valid_section_ids = set(
-            str(section.id)
-            for section in sections
-        )
+        sections = list(sections)
+        valid_section_ids = {section.id for section in sections}
 
         invalid_section_ids = [
-            section_id
-            for section_id in section_ids
-            if str(section_id) not in valid_section_ids
+            section_uuid
+            for section_uuid in section_uuids
+            if section_uuid not in valid_section_ids
         ]
 
         if invalid_section_ids:
-            invalid_sections = Section.objects.filter(
-                id__in=invalid_section_ids,
-            ).select_related(
-                "grade",
-                "branch",
+
+            invalid_sections = list(
+                Section.objects.filter(
+                    id__in=invalid_section_ids,
+                ).select_related(
+                    "grade",
+                    "branch",
+                )
             )
+
+            if len(invalid_sections) < len(invalid_section_ids):
+                return CustomResponse.errorResponse(
+                    description="One or more sections were not found."
+                )
 
             invalid_section_details = [
                 {
                     "id": str(section.id),
                     "name": section.name,
                     "grade": section.grade.name,
-                    "branch": (
-                        section.branch.name
-                        if section.branch
-                        else None
-                    ),
+                    "branch": section.branch.name if section.branch else None,
                 }
                 for section in invalid_sections
             ]
@@ -225,87 +291,74 @@ class CreateHomeworkAPIView(APIView):
             application_logger.warning(
                 "homework_create_failed",
                 reason="invalid_sections",
-                section_ids=section_ids,
-                invalid_section_ids=invalid_section_ids,
                 invalid_section_details=invalid_section_details,
                 grade_id=str(grade.id),
                 branch_id=str(branch.id) if branch else None,
             )
 
             return CustomResponse.errorResponse(
-                description="Invalid section(s): A. Section belongs to branch 'school', but no branch was selected.",
+                description=_invalid_section_message(invalid_sections, grade, branch),
                 data={
                     "invalid_sections": invalid_section_details,
                 },
             )
-        attachments = request.data.get("attachments", [])
 
-        if attachments is None:
-            attachments = []
+        # ------------------------------------------------------
+        # Attachments
+        # ------------------------------------------------------
+
+        attachments = data.get("attachments") or []
 
         if not isinstance(attachments, list):
-            application_logger.warning(
-                "homework_create_failed",
-                reason="invalid_attachments",
-                school_id=str(school.id),
-            )
-
             return CustomResponse.errorResponse(
                 description="attachments must be a list."
             )
 
         for attachment in attachments:
+
             if not isinstance(attachment, dict):
                 return CustomResponse.errorResponse(
                     description="Each attachment must be an object."
                 )
 
-            file_name = attachment.get("file_name")
-            file_url = attachment.get("file_url")
-
-            if not file_name:
+            if not attachment.get("file_name"):
                 return CustomResponse.errorResponse(
                     description="Attachment file_name is required."
                 )
 
-            if not file_url:
+            if not attachment.get("file_url"):
                 return CustomResponse.errorResponse(
                     description="Attachment file_url is required."
                 )
 
-        status = request.data.get(
-            "status",
-            Homework.Status.DRAFT,
-        )
+        # ------------------------------------------------------
+        # Status + dates
+        # ------------------------------------------------------
 
-        if status not in Homework.Status.values:
-            application_logger.warning(
-                "homework_create_failed",
-                reason="invalid_status",
-                status=status,
-                school_id=str(school.id),
-            )
+        homework_status = data.get("status", Homework.Status.DRAFT)
 
+        if homework_status not in Homework.Status.values:
             return CustomResponse.errorResponse(
                 description="Invalid status."
             )
 
-        assigned_date = request.data.get("assigned_date")
-
-        due_date = request.data.get("due_date")
-
-        if due_date < assigned_date:
-            application_logger.warning(
-                "homework_create_failed",
-                reason="invalid_due_date",
-                assigned_date=assigned_date,
-                due_date=due_date,
-                school_id=str(school.id),
+        try:
+            assigned_date = date.fromisoformat(str(data.get("assigned_date")))
+            due_date = date.fromisoformat(str(data.get("due_date")))
+        except (TypeError, ValueError):
+            return CustomResponse.errorResponse(
+                description="Invalid assigned_date or due_date. Use YYYY-MM-DD."
             )
 
+        if due_date < assigned_date:
             return CustomResponse.errorResponse(
                 description="Due date must be greater than or equal to assigned date."
             )
+
+        # ------------------------------------------------------
+        # Create
+        # ------------------------------------------------------
+
         try:
 
             with transaction.atomic():
@@ -317,11 +370,11 @@ class CreateHomeworkAPIView(APIView):
                     grade=grade,
                     subject=subject,
                     teacher=teacher,
-                    title=request.data.get("title").strip(),
-                    description=request.data.get("description").strip(),
+                    title=str(data.get("title")).strip(),
+                    description=str(data.get("description")).strip(),
                     assigned_date=assigned_date,
                     due_date=due_date,
-                    status=status,
+                    status=homework_status,
                 )
 
                 HomeworkSection.objects.bulk_create(
@@ -338,12 +391,13 @@ class CreateHomeworkAPIView(APIView):
                     [
                         HomeworkAttachment(
                             homework=homework,
-                            file_name=attachment["file_name"].strip(),
-                            file_url=attachment["file_url"].strip(),
+                            file_name=str(attachment["file_name"]).strip(),
+                            file_url=str(attachment["file_url"]).strip(),
                         )
                         for attachment in attachments
                     ]
                 )
+
                 create_calendar_event(
                     school=school,
                     title=homework.title,
@@ -357,7 +411,6 @@ class CreateHomeworkAPIView(APIView):
                     grade=grade,
                     sections=sections,
                 )
-
 
         except Exception as e:
 
@@ -381,7 +434,8 @@ class CreateHomeworkAPIView(APIView):
             grade_id=str(grade.id),
             subject_id=str(subject.id),
             teacher_id=str(teacher.id),
-            section_count=len(section_ids),
+            teacher_source=teacher_source,
+            section_count=len(sections),
             attachment_count=len(attachments),
             user_id=str(request.user.id),
         )
@@ -391,6 +445,14 @@ class CreateHomeworkAPIView(APIView):
             data={
                 "id": str(homework.id),
                 "title": homework.title,
+                "teacher": {
+                    "id": str(teacher.id),
+                    "name": teacher.name,
+                },
+                "sections": [
+                    {"id": str(section.id), "name": section.name}
+                    for section in sections
+                ],
             },
         )
 

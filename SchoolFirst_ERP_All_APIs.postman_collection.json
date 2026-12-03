@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "93f06a9d-1d53-41d1-b37f-76127504dad0",
+    "_postman_id": "d06a323c-76cb-4f41-81aa-b48ddcd42893",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -13694,7 +13694,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"section_ids\": [\n    \"{{sectionId}}\"\n  ],\n  \"attachments\": [\n    {\n      \"file_name\": \"Sample file name\",\n      \"file_url\": \"https://example.com/file.png\"\n    }\n  ],\n  \"status\": \"ACTIVE\",\n  \"assigned_date\": \"2026-11-26\",\n  \"due_date\": \"2026-11-26\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"subject_id\": \"{{subjectId}}\",\n  \"teacher_id\": \"{{teacherId}}\",\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\"\n}",
+              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"section_ids\": [\n    \"{{sectionId}}\"\n  ],\n  \"status\": \"ACTIVE\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"subject_id\": \"{{subjectId}}\",\n  \"teacher_id\": \"{{teacherId}}\",\n  \"attachments\": [],\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"assigned_date\": \"2026-11-26\",\n  \"due_date\": \"2026-11-26\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
