@@ -4,11 +4,12 @@ from decimal import Decimal
 from django.db.models import Count, DecimalField, F, Q, Sum, Value
 from django.db.models.functions import Coalesce, TruncMonth
 
-
+from apps.activities.models import Activities
 from apps.attendance.models import Leave, StudentAttendance
 from apps.bulletin.models import Bulletin
 from apps.calendar.models import CalendarEvent
 from apps.core.models import UserRoles
+from apps.edutainment.models import Feed
 from apps.fee.models import StudentFee, StudentFeePayment
 from apps.ptm.models import ParentTeacherMeeting
 from apps.school.models.school import AcademicYear, Staff, Student
@@ -38,6 +39,8 @@ TREND_MONTHS = 6
 UPCOMING_EVENTS_LIMIT = 5
 SCHOOL_UPDATES_LIMIT = 5
 BIRTHDAY_WINDOW_DAYS = 7
+FEATURED_ARTICLES_LIMIT = 3
+
 
 PRESENT_STATUSES = [
     StudentAttendance.AttendanceStatus.PRESENT,
@@ -361,12 +364,62 @@ def build_fee_overview(school, academic_year, today):
     }
 
 
+def _is_leap(year):
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+def _birthday_filter(target_days):
+    """
+    DB filter: date_of_birth month/day falls on any of target_days.
+    29 Feb birthdays are celebrated on 28 Feb in non-leap years.
+    """
+    condition = Q()
+
+    for day in target_days:
+        condition |= Q(date_of_birth__month=day.month, date_of_birth__day=day.day)
+
+        if day.month == 2 and day.day == 28 and not _is_leap(day.year):
+            condition |= Q(date_of_birth__month=2, date_of_birth__day=29)
+
+    return condition
+
+
+def _celebration_day(date_of_birth, target_days):
+    """Which of target_days this date of birth is celebrated on (or None)."""
+    for day in target_days:
+        if (date_of_birth.month, date_of_birth.day) == (day.month, day.day):
+            return day
+        if (
+            (date_of_birth.month, date_of_birth.day) == (2, 29)
+            and (day.month, day.day) == (2, 28)
+            and not _is_leap(day.year)
+        ):
+            return day
+    return None
+
+
 def build_birthdays(school, today):
-    window_end = today + timedelta(days=BIRTHDAY_WINDOW_DAYS - 1)
+
+    yesterday = today - timedelta(days=1)
+    tomorrow = today + timedelta(days=1)
+    target_days = [yesterday, today, tomorrow]
+
+    labels = {
+        yesterday: "YESTERDAY",
+        today: "TODAY",
+        tomorrow: "TOMORROW",
+    }
+
+    birthday_filter = _birthday_filter(target_days)
 
     people = []
 
+    # --------------------------------------------------
+    # Students (only the matching rows are loaded)
+    # --------------------------------------------------
+
     students = Student.objects.filter(
+        birthday_filter,
         school=school,
         status=Student.Status.ACTIVE,
         date_of_birth__isnull=False,
@@ -383,26 +436,34 @@ def build_birthdays(school, today):
     )
 
     for student in students:
-        birthday = next_birthday(student.date_of_birth, today)
 
-        if birthday and birthday <= window_end:
-            people.append({
-                "type": "STUDENT",
-                "id": str(student.id),
-                "name": student.name,
-                "image": student.photo_url,
-                "subtitle": " ".join(
-                    part for part in [
-                        student.grade.name if student.grade_id else None,
-                        student.section.name if student.section_id else None,
-                    ] if part
-                ),
-                "birthday": birthday,
-                "turns": birthday.year - student.date_of_birth.year,
-                "is_today": birthday == today,
-            })
+        birthday = _celebration_day(student.date_of_birth, target_days)
+
+        if birthday is None:
+            continue
+
+        people.append({
+            "type": "STUDENT",
+            "id": str(student.id),
+            "name": student.name,
+            "image": student.photo_url,
+            "subtitle": " ".join(
+                part for part in [
+                    student.grade.name if student.grade_id else None,
+                    student.section.name if student.section_id else None,
+                ] if part
+            ),
+            "birthday": birthday,
+            "turns": birthday.year - student.date_of_birth.year,
+            "day": labels[birthday],
+        })
+
+    # --------------------------------------------------
+    # Staff
+    # --------------------------------------------------
 
     staff_members = Staff.objects.filter(
+        birthday_filter,
         school=school,
         status=Staff.Status.ACTIVE,
         date_of_birth__isnull=False,
@@ -416,30 +477,37 @@ def build_birthdays(school, today):
     )
 
     for staff in staff_members:
-        birthday = next_birthday(staff.date_of_birth, today)
 
-        if birthday and birthday <= window_end:
-            people.append({
-                "type": "STAFF",
-                "id": str(staff.id),
-                "name": staff.name,
-                "image": staff.profile_image,
-                "subtitle": staff.department or staff.get_staff_type_display(),
-                "birthday": birthday,
-                "turns": None,
-                "is_today": birthday == today,
-            })
+        birthday = _celebration_day(staff.date_of_birth, target_days)
 
-    people.sort(key=lambda item: (item["birthday"], item["name"]))
+        if birthday is None:
+            continue
 
-    today_list = [item for item in people if item["is_today"]]
+        people.append({
+            "type": "STAFF",
+            "id": str(staff.id),
+            "name": staff.name,
+            "image": staff.profile_image,
+            "subtitle": staff.department or staff.get_staff_type_display(),
+            "birthday": birthday,
+            "turns": None,
+            "day": labels[birthday],
+        })
+
+    people.sort(key=lambda item: (item["type"] != "STUDENT", item["name"]))
+
+    grouped = {
+        "yesterday": [p for p in people if p["day"] == "YESTERDAY"],
+        "today": [p for p in people if p["day"] == "TODAY"],
+        "tomorrow": [p for p in people if p["day"] == "TOMORROW"],
+    }
 
     return {
         "total": len(people),
-        "today_count": len(today_list),
-        "this_week_count": len(people) - len(today_list),
-        "today": today_list,
-        "this_week": [item for item in people if not item["is_today"]],
+        "yesterday_count": len(grouped["yesterday"]),
+        "today_count": len(grouped["today"]),
+        "tomorrow_count": len(grouped["tomorrow"]),
+        **grouped,
     }
 
 
@@ -600,6 +668,73 @@ def build_insights(school, today, weekly_attendance, fee_overview):
     return insights
 
 
+def build_calendar_video(today):
+    """
+    "School Announcements & Media" card = Family Life Skills Calendar.
+    Today's activity; if none today, the next upcoming one; else None.
+    Activities has no SoftDeleteManager -> filter is_deleted by hand.
+    """
+
+    activities = Activities.objects.filter(
+        is_deleted=False,
+    )
+
+    activity = (
+        activities.filter(date=today).first()
+        or activities.filter(date__gt=today).order_by("date").first()
+    )
+
+    if activity is None:
+        return None
+
+    return {
+        "id": str(activity.id),
+        "date": activity.date,
+        "is_today": activity.date == today,
+        "title": activity.title,
+        "theme": activity.theme,
+        "prompt": activity.prompt,
+        "benefit": activity.benefit,
+        "description": activity.description,
+        "image": activity.image,
+        "youtube_video_url": activity.youtube_video_url,
+        "source": "Family Life Skills Calendar",
+    }
+
+
+def build_featured_articles(school, today):
+    """
+    "NEW ARTICLE" card (with the slide dots) = latest published edutainment feeds
+    for this school: global feeds (school_id NULL) + this school's own,
+    minus feeds this school rejected, posted on or before today.
+    """
+
+    feeds = Feed.objects.filter(
+        Q(school_id__isnull=True) | Q(school_id=school.id),
+        status=Feed.FeedStatus.PUBLISHED,
+        posting_date__lte=today,
+        is_deleted=False,
+    ).exclude(
+        rejected_school_ids__contains=[str(school.id)],
+    ).order_by(
+        "-posting_date",
+        "-created_at",
+    )[:FEATURED_ARTICLES_LIMIT]
+
+    return [
+        {
+            "id": str(feed.id),
+            "heading": feed.heading,
+            "description": feed.description,
+            "image": feed.image,
+            "feed_type": feed.feed_type,
+            "category": feed.f_category,
+            "posting_date": feed.posting_date,
+            "is_new": (today - feed.posting_date).days <= 7,
+        }
+        for feed in feeds
+    ]
+
 # =====================================================================
 #  MAIN DASHBOARD
 # =====================================================================
@@ -691,6 +826,7 @@ class SchoolDashboardAPIView(APIView):
                 "weekly_attendance": weekly_attendance,
                 "fee_overview": fee_overview,
                 "upcoming_events": build_upcoming_events(school, today),
+                "calendar_video": build_calendar_video(today),
                 "action_items": build_action_items(school, today, fee_overview),
                 "insights": build_insights(school, today, weekly_attendance, fee_overview),
             }
