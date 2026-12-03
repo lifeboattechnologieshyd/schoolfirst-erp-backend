@@ -1,3 +1,5 @@
+import uuid
+
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -598,18 +600,49 @@ class CurriculumSubjectCreateAPIView(APIView):
     required_permission = "curriculum.subject.create"
 
     def post(self, request):
+
+        data = request.data
+
         try:
-            data = request.data
 
-            error = validate_required_fields(
-                data,
-                ["curriculum_id", "grade_id", "name"]
-            )
+            # --------------------------------------------------
+            # Required fields
+            # --------------------------------------------------
 
-            if error:
+            name = str(data.get("name") or "").strip()
+
+            if not data.get("curriculum_id"):
                 return CustomResponse.errorResponse(
-                    description=error
+                    description="curriculum_id is required."
                 )
+
+            if not name:
+                return CustomResponse.errorResponse(
+                    description="name is required."
+                )
+
+            if len(name) > 150:
+                return CustomResponse.errorResponse(
+                    description="name must be at most 150 characters."
+                )
+
+            # grade_ids (new) or grade_id (old clients)
+            grade_ids = data.get("grade_ids")
+
+            if grade_ids in (None, "", []) and data.get("grade_id"):
+                grade_ids = [data.get("grade_id")]
+
+            if not isinstance(grade_ids, list) or not grade_ids:
+                return CustomResponse.errorResponse(
+                    description="grade_ids is required and must be a non-empty list."
+                )
+
+            # remove duplicates, keep order
+            grade_ids = list(dict.fromkeys(str(grade_id) for grade_id in grade_ids))
+
+            # --------------------------------------------------
+            # Curriculum
+            # --------------------------------------------------
 
             curriculum = validate_parent(
                 Curriculum,
@@ -621,49 +654,145 @@ class CurriculumSubjectCreateAPIView(APIView):
                     description="Curriculum not found."
                 )
 
-            grade = Grades.objects.filter(
-                id=data.get("grade_id"),
-                is_active=True
-            ).first()
+            # --------------------------------------------------
+            # Grades: must exist, be active, and be assigned to
+            # this curriculum. Any invalid grade -> nothing is created.
+            # --------------------------------------------------
 
-            if not grade:
+            valid_uuids = []
+            invalid_ids = []
+
+            for grade_id in grade_ids:
+                try:
+                    valid_uuids.append(uuid.UUID(grade_id))
+                except (ValueError, TypeError, AttributeError):
+                    invalid_ids.append(grade_id)
+
+            if invalid_ids:
                 return CustomResponse.errorResponse(
-                    description="Grade not found."
+                    description="Invalid grade id(s).",
+                    data={"invalid_grade_ids": invalid_ids},
                 )
 
-            if not curriculum.grades.filter(
-                id=grade.id,
-                is_active=True
-            ).exists():
+            assigned_grades = {
+                grade.id: grade
+                for grade in curriculum.grades.filter(
+                    id__in=valid_uuids,
+                    is_active=True,
+                    is_deleted=False,
+                )
+            }
+
+            not_assigned = [
+                str(grade_uuid)
+                for grade_uuid in valid_uuids
+                if grade_uuid not in assigned_grades
+            ]
+
+            if not_assigned:
                 return CustomResponse.errorResponse(
-                    description="Selected grade is not assigned to this curriculum."
+                    description=(
+                        "Some grades were not found or are not assigned "
+                        "to this curriculum."
+                    ),
+                    data={"invalid_grade_ids": not_assigned},
                 )
 
-            subject = CurriculumSubject.objects.create(
-                curriculum=curriculum,
-                grade=grade,
-                name=data.get("name"),
-                description=data.get("description"),
-                thumbnail_image=data.get("thumbnail_image"),
-                serial_number=data.get("serial_number", 1),
-                is_active=data.get("is_active", True)
+            # --------------------------------------------------
+            # Skip grades that already have this subject
+            # (CurriculumSubject has no SoftDeleteManager ->
+            #  filter is_deleted by hand; name match ignores case)
+            # --------------------------------------------------
+
+            existing_grade_ids = set(
+                CurriculumSubject.objects.filter(
+                    curriculum=curriculum,
+                    grade_id__in=assigned_grades.keys(),
+                    name__iexact=name,
+                    is_deleted=False,
+                ).values_list(
+                    "grade_id",
+                    flat=True,
+                )
             )
+
+            # --------------------------------------------------
+            # Create one subject per remaining grade
+            # --------------------------------------------------
+
+            created = []
+            skipped = []
+
+            with transaction.atomic():
+
+                for grade_uuid in valid_uuids:
+
+                    grade = assigned_grades[grade_uuid]
+
+                    if grade.id in existing_grade_ids:
+                        skipped.append(
+                            {
+                                "grade_id": str(grade.id),
+                                "grade": grade.name,
+                                "reason": "Subject already exists",
+                            }
+                        )
+                        continue
+
+                    subject = CurriculumSubject.objects.create(
+                        curriculum=curriculum,
+                        grade=grade,
+                        name=name,
+                        description=data.get("description"),
+                        thumbnail_image=data.get("thumbnail_image"),
+                        serial_number=data.get("serial_number") or 1,
+                        is_active=data.get("is_active", True),
+                    )
+
+                    created.append(
+                        {
+                            "id": str(subject.id),
+                            "grade_id": str(grade.id),
+                            "grade": grade.name,
+                            "name": subject.name,
+                        }
+                    )
+
+            application_logger.info(
+                "curriculum_subjects_created",
+                user_id=str(request.user.id),
+                curriculum_id=str(curriculum.id),
+                name=name,
+                created_count=len(created),
+                skipped_count=len(skipped),
+            )
+
+            if not created:
+                description = "Subject already exists for all selected grades."
+            elif skipped:
+                description = f"Subject created for {len(created)} grade(s); {len(skipped)} skipped."
+            else:
+                description = f"Subject created for {len(created)} grade(s)."
 
             return CustomResponse.successResponse(
                 data={
-                    "id": str(subject.id),
                     "curriculum_id": str(curriculum.id),
-                    "grade_id": str(grade.id),
-                    "grade": grade.name,
-                    "name": subject.name,
+                    "created": created,
+                    "skipped": skipped,
+                    "created_count": len(created),
+                    "skipped_count": len(skipped),
                 },
-                description="Subject created successfully."
+                description=description,
             )
 
-        except Exception:
+        except Exception as e:
+
             application_logger.exception(
-                "Error creating curriculum subject"
+                "curriculum_subject_create_failed",
+                user_id=str(request.user.id),
+                error=str(e),
             )
+
             return CustomResponse.errorResponse(
                 description="Unable to create subject."
             )
