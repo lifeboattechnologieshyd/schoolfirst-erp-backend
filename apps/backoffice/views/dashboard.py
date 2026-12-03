@@ -12,7 +12,7 @@ from apps.core.models import UserRoles
 from apps.edutainment.models import Feed
 from apps.fee.models import StudentFee, StudentFeePayment
 from apps.ptm.models import ParentTeacherMeeting
-from apps.school.models.school import AcademicYear, Staff, Student
+from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner
 
 import uuid
 from datetime import datetime, time, timedelta
@@ -24,6 +24,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
 from apps.homework.models import Homework, HomeworkSubmission
+from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse
 from shared.permissions import HasPermission
 from shared.utils.logger import application_logger
@@ -735,6 +736,42 @@ def build_featured_articles(school, today):
         for feed in feeds
     ]
 
+def build_banners(school, branch_id=None):
+    """
+    Active ADMIN_DASHBOARD banners for the dashboard header, newest first.
+    branch_id given -> whole-school banners + that branch's banners.
+    No branch_id    -> all active dashboard banners of the school.
+    """
+
+    banners = SchoolBanner.objects.filter(
+        school=school,
+        placement=SchoolBanner.Placement.ADMIN_DASHBOARD,
+        is_active=True,
+    ).select_related(
+        "branch",
+    )
+
+    if branch_id:
+        banners = banners.filter(
+            Q(branch__isnull=True) | Q(branch_id=branch_id)
+        )
+
+    banners = banners.order_by("-created_at")
+
+    return [
+        {
+            "id": str(banner.id),
+            "image": banner.image,
+            "placement": banner.placement,
+            "branch": (
+                {"id": str(banner.branch.id), "name": banner.branch.name}
+                if banner.branch
+                else None
+            ),
+        }
+        for banner in banners
+    ]
+
 # =====================================================================
 #  MAIN DASHBOARD
 # =====================================================================
@@ -778,6 +815,7 @@ class SchoolDashboardAPIView(APIView):
             fee_overview = build_fee_overview(school, academic_year, today)
             weekly_attendance = build_weekly_attendance(school, today)
 
+
             # --------------------------------------------------
             # HEADER
             # --------------------------------------------------
@@ -816,6 +854,10 @@ class SchoolDashboardAPIView(APIView):
                     "end_date": academic_year.end_date,
                 } if academic_year else None,
                 "school_updates": build_school_updates(school),
+                "banners": build_banners(
+                    school,
+                    parse_uuid(request.headers.get("X-Branch-Id")),
+                ),
                 "stats": {
                     "total_students": build_count_card(students, today, TREND_MONTHS),
                     "teaching_staff": build_count_card(teaching_staff, today, TREND_MONTHS),

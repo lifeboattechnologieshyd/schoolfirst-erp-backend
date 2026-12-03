@@ -8333,11 +8333,24 @@ class BannerCreateAPIView(APIView):
             if error:
                 return CustomResponse.errorResponse(description=error)
 
+            placement = data.get("placement") or SchoolBanner.Placement.PARENT_APP
+
+            if placement not in SchoolBanner.Placement.values:
+                return CustomResponse.errorResponse(
+                    description=(
+                        "placement must be one of: "
+                        + ", ".join(SchoolBanner.Placement.values)
+                    )
+                )
+
+
             banner = SchoolBanner.objects.create(
                 school=school,
                 branch=branch,
                 image=image,
                 is_active=parse_bool(data.get("is_active", True)),
+
+
             )
 
             application_logger.info(

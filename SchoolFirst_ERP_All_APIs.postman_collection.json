@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "8e55f639-bb66-4899-8045-5fb5247658eb",
+    "_postman_id": "93f06a9d-1d53-41d1-b37f-76127504dad0",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9292,6 +9292,12 @@
                 "key": "X-School-Id",
                 "value": "{{schoolId}}",
                 "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
               }
             ],
             "url": {
@@ -17057,7 +17063,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"image\": \"https://example.com/file.png\",\n  \"branch_id\": \"{{branchId}}\",\n  \"is_active\": false\n}",
+              "raw": "{\n  \"image\": \"https://example.com/file.png\",\n  \"branch_id\": \"{{branchId}}\",\n  \"placement\": \"Sample placement\",\n  \"is_active\": false\n}",
               "options": {
                 "raw": {
                   "language": "json"
