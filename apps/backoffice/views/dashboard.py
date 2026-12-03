@@ -67,12 +67,12 @@ def get_school_now():
 
 def get_greeting(now):
     if now.hour < 12:
-        return "Good morning"
+        return "Good Morning"
 
     if now.hour < 17:
-        return "Good afternoon"
+        return "Good Afternoon"
 
-    return "Good evening"
+    return "Good Evening"
 
 
 def month_start(day, months_back=0):
