@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from django.db.models import Q, Sum, OuterRef, Exists, Count, F, ExpressionWrapper, DecimalField, Value
 from django.db.models.functions import Coalesce
@@ -15,10 +16,12 @@ from apps.fee.models import FeeType, FeeTemplateItem, FeeTemplate, FeeCollection
     FeePlanInstallment, FeePlanGrade, FeeTemplateCollectionPlan, StudentFeeSummary
 from apps.school.models.school import AcademicYear, Grade, Student
 from shared.helpers.family_zone import parse_uuid
+from shared.helpers.fee_payment import utr_used_by_other_payment, validate_payment_references, REFERENCE_FIELDS, \
+    clean_text
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
 from shared.utils.fee import generate_student_fees
-from shared.utils.logger import application_logger
+from shared.utils.logger import application_logger, audit_logger
 from decimal import Decimal, InvalidOperation
 from django.db import transaction, IntegrityError
 
@@ -5929,7 +5932,33 @@ class FeePlanInstallmentUpdateAPIView(APIView):
 
 
 
+
+SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+ZERO = Decimal("0.00")
+
+
+def _fee_payable(fee):
+    """total - concession + late fee"""
+    return (
+        Decimal(str(fee.total_amount or 0))
+        - Decimal(str(fee.concession_amount or 0))
+        + Decimal(str(fee.late_fee or 0))
+    )
+
+
+def _fee_outstanding(fee):
+    return _fee_payable(fee) - Decimal(str(fee.paid_amount or 0))
+
+
 class StudentFeePaymentCreateAPIView(APIView):
+    """
+    POST collect/fee
+
+    One collection = one receipt_number. The amount is allocated to the
+    student's oldest outstanding fees first; one StudentFeePayment row is
+    created per fee, all with the SAME receipt_number and references.
+    """
+
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_fee_payment.create"
 
@@ -5937,130 +5966,162 @@ class StudentFeePaymentCreateAPIView(APIView):
         school = request.school
 
         student_id = request.data.get("student_id")
-        receipt_number = request.data.get("receipt_number")
+        receipt_number = clean_text(request.data.get("receipt_number"))
         amount = request.data.get("amount")
         payment_mode = request.data.get("payment_mode")
         payment_date = request.data.get("payment_date")
+        gateway_name = clean_text(request.data.get("gateway_name"))
+        remarks = clean_text(request.data.get("remarks"))
 
-        transaction_id = request.data.get("transaction_id")
-        gateway_name = request.data.get("gateway_name")
-        remarks = request.data.get("remarks")
+        if school is None:
+            return CustomResponse.errorResponse(
+                description="School not found."
+            )
 
         application_logger.info(
             "student_fee_payment_started",
-            extra={
-                "school_id": str(school.id),
-                "student_id": str(student_id),
-                "receipt_number": receipt_number,
-            },
+            school_id=str(school.id),
+            student_id=str(student_id),
+            receipt_number=receipt_number,
+            payment_mode=payment_mode,
+            requested_by=str(request.user.id),
         )
 
+        # --------------------------------------------------
+        # Required fields
+        # --------------------------------------------------
+        student_uuid = parse_uuid(student_id)
+
+        if student_uuid is None:
+            return CustomResponse.errorResponse(
+                description="Valid student ID is required."
+            )
+
+        if not receipt_number:
+            return CustomResponse.errorResponse(
+                description="Receipt number is required."
+            )
+
+        if len(receipt_number) > 50:
+            return CustomResponse.errorResponse(
+                description="Receipt number can be at most 50 characters."
+            )
+
+        if amount in (None, ""):
+            return CustomResponse.errorResponse(
+                description="Payment amount is required."
+            )
+
+        if not payment_mode:
+            return CustomResponse.errorResponse(
+                description="Payment mode is required."
+            )
+
+        # --------------------------------------------------
+        # Amount
+        # --------------------------------------------------
         try:
-            # --------------------------------------------------
-            # Validate required fields
-            # --------------------------------------------------
+            payment_amount = Decimal(str(amount))
+        except (InvalidOperation, ValueError, TypeError):
+            return CustomResponse.errorResponse(
+                description="Invalid payment amount."
+            )
 
-            if not student_id:
-                return CustomResponse.errorResponse(
-                    description="Student ID is required."
+        if (
+            not payment_amount.is_finite()
+            or payment_amount <= ZERO
+            or payment_amount.as_tuple().exponent < -2
+        ):
+            return CustomResponse.errorResponse(
+                description=(
+                    "Payment amount must be positive "
+                    "and have at most two decimal places."
                 )
+            )
 
-            if not receipt_number:
-                return CustomResponse.errorResponse(
-                    description="Receipt number is required."
+        # --------------------------------------------------
+        # Payment mode + references (UTR / cheque / txn id)
+        # --------------------------------------------------
+        if payment_mode not in StudentFeePayment.PaymentMode.values:
+            return CustomResponse.errorResponse(
+                description=(
+                    "Invalid payment mode. Use "
+                    f"{', '.join(StudentFeePayment.PaymentMode.values)}."
                 )
+            )
 
-            if amount in (None, ""):
-                return CustomResponse.errorResponse(
-                    description="Payment amount is required."
-                )
+        references, reference_error = validate_payment_references(
+            payment_mode,
+            request.data,
+        )
 
-            if not payment_mode:
-                return CustomResponse.errorResponse(
-                    description="Payment mode is required."
-                )
+        if reference_error:
+            return CustomResponse.errorResponse(
+                description=reference_error
+            )
 
-            # --------------------------------------------------
-            # Validate amount
-            # --------------------------------------------------
-
-            try:
-                payment_amount = Decimal(str(amount))
-            except (InvalidOperation, ValueError, TypeError):
-                return CustomResponse.errorResponse(
-                    description="Invalid payment amount."
-                )
+        # --------------------------------------------------
+        # Payment date
+        # --------------------------------------------------
+        if payment_date:
+            parsed_payment_date = parse_datetime(str(payment_date))
 
             if (
-                not payment_amount.is_finite()
-                or payment_amount <= Decimal("0.00")
-                or payment_amount.as_tuple().exponent < -2
+                parsed_payment_date is None
+                or timezone.is_naive(parsed_payment_date)
             ):
                 return CustomResponse.errorResponse(
                     description=(
-                        "Payment amount must be positive "
-                        "and have at most two decimal places."
+                        "Payment date must be valid and include a timezone."
                     )
                 )
 
-            # --------------------------------------------------
-            # Validate payment mode
-            # --------------------------------------------------
-
-            valid_modes = [
-                choice[0]
-                for choice in StudentFeePayment.PaymentMode.choices
-            ]
-
-            if payment_mode not in valid_modes:
+            if parsed_payment_date > timezone.now():
                 return CustomResponse.errorResponse(
-                    description="Invalid payment mode."
+                    description="Payment date cannot be in the future."
                 )
+        else:
+            parsed_payment_date = timezone.now()
 
-            # --------------------------------------------------
-            # Validate payment date
-            # --------------------------------------------------
+        # --------------------------------------------------
+        # Student
+        # --------------------------------------------------
+        student = (
+            Student.objects
+            .filter(id=student_uuid, school=school)
+            .select_related("academic_year")
+            .first()
+        )
 
-            if payment_date:
-                parsed_payment_date = parse_datetime(payment_date)
+        if student is None:
+            return CustomResponse.errorResponse(
+                description="Student not found."
+            )
 
-                if (
-                    parsed_payment_date is None
-                    or timezone.is_naive(parsed_payment_date)
-                ):
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "Payment date must be valid "
-                            "and include a timezone."
-                        )
-                    )
-            else:
-                parsed_payment_date = timezone.now()
+        if student.academic_year_id is None:
+            return CustomResponse.errorResponse(
+                description="Student has no academic year assigned."
+            )
 
-            # --------------------------------------------------
-            # Process payment
-            # --------------------------------------------------
+        today = timezone.now().astimezone(SCHOOL_TIME_ZONE).date()
 
+        # --------------------------------------------------
+        # Save
+        # --------------------------------------------------
+        try:
             with transaction.atomic():
 
-                # Lock fee records to avoid concurrent payment updates.
-                # This assumes StudentFee has a fee_template FK.
+                # Lock the student's fees so two counters cannot
+                # collect against the same balance at the same time.
                 student_fees = list(
                     StudentFee.objects
                     .select_for_update()
                     .filter(
                         school=school,
-                        student_id=student_id,
-                        fee_template__academic_year=(
-                            Student.objects.get(
-                                id=student_id,
-                                school=school,
-                            ).academic_year
-                        ),
+                        student=student,
+                        fee_template__academic_year_id=student.academic_year_id,
                     )
-                    .exclude(
-                        status=StudentFee.Status.WAIVED
-                    )
+                    .exclude(status=StudentFee.Status.WAIVED)
                     .order_by("due_date", "created_at", "id")
                 )
 
@@ -6077,27 +6138,30 @@ class StudentFeePaymentCreateAPIView(APIView):
                         description="Receipt number already exists."
                     )
 
-                # --------------------------------------------------
-                # Calculate total outstanding amount
-                # --------------------------------------------------
-
-                total_outstanding = Decimal("0.00")
-
-                for fee in student_fees:
-                    payable = (
-                        Decimal(str(fee.total_amount))
-                        - Decimal(str(fee.concession_amount or 0))
-                        + Decimal(str(fee.late_fee or 0))
+                if utr_used_by_other_payment(
+                    school,
+                    references["utr_number"],
+                ):
+                    return CustomResponse.errorResponse(
+                        description=(
+                            "This UTR number is already recorded "
+                            "for another payment."
+                        )
                     )
 
-                    outstanding = (
-                        payable - Decimal(str(fee.paid_amount or 0))
-                    )
+                # ------------------------------------------
+                # Outstanding
+                # ------------------------------------------
+                total_outstanding = sum(
+                    (
+                        outstanding
+                        for outstanding in map(_fee_outstanding, student_fees)
+                        if outstanding > ZERO
+                    ),
+                    ZERO,
+                )
 
-                    if outstanding > Decimal("0.00"):
-                        total_outstanding += outstanding
-
-                if total_outstanding <= Decimal("0.00"):
+                if total_outstanding <= ZERO:
                     return CustomResponse.errorResponse(
                         description="The student has no outstanding fees."
                     )
@@ -6105,232 +6169,559 @@ class StudentFeePaymentCreateAPIView(APIView):
                 if payment_amount > total_outstanding:
                     return CustomResponse.errorResponse(
                         description=(
-                            f"Payment exceeds the total outstanding "
+                            "Payment exceeds the total outstanding "
                             f"amount of {total_outstanding:.2f}."
                         )
                     )
 
-                # --------------------------------------------------
-                # Allocate payment to oldest outstanding fees
-                # --------------------------------------------------
-
+                # ------------------------------------------
+                # Allocate to oldest outstanding fees first
+                # ------------------------------------------
                 remaining_payment = payment_amount
                 created_payments = []
 
-                for index, fee in enumerate(student_fees, start=1):
-
-                    if remaining_payment <= Decimal("0.00"):
+                for fee in student_fees:
+                    if remaining_payment <= ZERO:
                         break
 
-                    payable = (
-                        Decimal(str(fee.total_amount))
-                        - Decimal(str(fee.concession_amount or 0))
-                        + Decimal(str(fee.late_fee or 0))
-                    )
-
+                    payable = _fee_payable(fee)
                     paid = Decimal(str(fee.paid_amount or 0))
                     outstanding = payable - paid
 
-                    if outstanding <= Decimal("0.00"):
+                    if outstanding <= ZERO:
                         continue
 
-                    allocated_amount = min(
-                        remaining_payment,
-                        outstanding,
-                    )
-
-                    # StudentFeePayment has a unique constraint on
-                    # (school, receipt_number). Use a unique number
-                    # for each fee allocation.
-                    allocation_receipt = (
-                        f"{receipt_number}-{index:02d}"
-                    )
-
-                    if StudentFeePayment.objects.filter(
-                        school=school,
-                        receipt_number=allocation_receipt,
-                    ).exists():
-                        raise ValueError(
-                            f"Receipt number {allocation_receipt} "
-                            "already exists."
-                        )
+                    allocated_amount = min(remaining_payment, outstanding)
 
                     payment = StudentFeePayment.objects.create(
                         school=school,
                         student_fee=fee,
-                        receipt_number=allocation_receipt,
+                        receipt_number=receipt_number,
                         amount=allocated_amount,
                         payment_mode=payment_mode,
                         payment_date=parsed_payment_date,
-                        transaction_id=transaction_id or None,
-                        gateway_name=gateway_name or None,
-                        remarks=remarks or None,
+                        gateway_name=gateway_name,
+                        remarks=remarks,
                         collected_by=request.user,
+                        **references,
                     )
 
-                    new_paid_amount = paid + allocated_amount
-                    remaining_balance = payable - new_paid_amount
+                    fee.paid_amount = paid + allocated_amount
 
-                    fee.paid_amount = new_paid_amount
-
-                    if remaining_balance <= Decimal("0.00"):
+                    if payable - fee.paid_amount <= ZERO:
                         fee.status = StudentFee.Status.PAID
-                    elif (
-                        fee.due_date
-                        and fee.due_date < timezone.localdate()
-                    ):
+                    elif fee.due_date and fee.due_date < today:
                         fee.status = StudentFee.Status.OVERDUE
                     else:
                         fee.status = StudentFee.Status.PARTIAL
 
                     fee.save(
-                        update_fields=[
-                            "paid_amount",
-                            "status",
-                            "updated_at",
-                        ]
+                        update_fields=["paid_amount", "status", "updated_at"]
                     )
 
                     created_payments.append({
                         "payment_id": str(payment.id),
                         "student_fee_id": str(fee.id),
-                        "receipt_number": payment.receipt_number,
+                        "due_date": (
+                            fee.due_date.isoformat() if fee.due_date else None
+                        ),
                         "amount": str(allocated_amount),
+                        "fee_status": fee.status,
                     })
 
                     remaining_payment -= allocated_amount
 
-                if remaining_payment != Decimal("0.00"):
-                    raise ValueError(
-                        "Unable to allocate the entire payment."
-                    )
+                if remaining_payment != ZERO:
+                    # Rolls back every row created above.
+                    raise ValueError("Unable to allocate the entire payment.")
 
-                # --------------------------------------------------
+                # ------------------------------------------
                 # Recalculate StudentFeeSummary
-                # --------------------------------------------------
-
-                # Use the academic year of the student.
-                student = Student.objects.get(
-                    id=student_id,
-                    school=school,
+                # ------------------------------------------
+                fee_totals = (
+                    StudentFee.objects
+                    .filter(
+                        school=school,
+                        student=student,
+                        fee_template__academic_year_id=student.academic_year_id,
+                    )
+                    .exclude(status=StudentFee.Status.WAIVED)
+                    .aggregate(
+                        total_fee=Sum("total_amount"),
+                        total_concession=Sum("concession_amount"),
+                        total_late_fee=Sum("late_fee"),
+                        total_paid=Sum("paid_amount"),
+                    )
                 )
 
-                fee_totals = StudentFee.objects.filter(
-                    school=school,
-                    student=student,
-                    fee_template__academic_year=student.academic_year,
-                ).exclude(
-                    status=StudentFee.Status.WAIVED
-                ).aggregate(
-                    total_fee=Sum("total_amount"),
-                    total_concession=Sum("concession_amount"),
-                    total_late_fee=Sum("late_fee"),
-                    total_paid=Sum("paid_amount"),
-                )
+                total_fee = fee_totals["total_fee"] or ZERO
+                total_concession = fee_totals["total_concession"] or ZERO
+                total_late_fee = fee_totals["total_late_fee"] or ZERO
+                total_paid = fee_totals["total_paid"] or ZERO
 
-                total_fee = (
-                    fee_totals["total_fee"] or Decimal("0.00")
-                )
-                total_concession = (
-                    fee_totals["total_concession"] or Decimal("0.00")
-                )
-                total_late_fee = (
-                    fee_totals["total_late_fee"] or Decimal("0.00")
-                )
-                total_paid = (
-                    fee_totals["total_paid"] or Decimal("0.00")
-                )
-
-                outstanding_amount = (
-                    total_fee
-                    - total_concession
-                    + total_late_fee
-                    - total_paid
+                outstanding_amount = max(
+                    total_fee - total_concession + total_late_fee - total_paid,
+                    ZERO,
                 )
 
                 summary, _ = StudentFeeSummary.objects.update_or_create(
                     school=school,
                     student=student,
-                    academic_year=student.academic_year,
+                    academic_year_id=student.academic_year_id,
                     defaults={
                         "total_fee": total_fee,
                         "total_concession": total_concession,
                         "total_late_fee": total_late_fee,
                         "total_paid": total_paid,
-                        "outstanding_amount": max(
-                            outstanding_amount,
-                            Decimal("0.00"),
-                        ),
+                        "outstanding_amount": outstanding_amount,
                     },
                 )
 
-                application_logger.info(
-                    "student_fee_payment_completed",
-                    extra={
-                        "school_id": str(school.id),
-                        "student_id": str(student.id),
-                        "total_payment": str(payment_amount),
-                        "payment_count": len(created_payments),
-                        "summary_id": str(summary.id),
-                        "total_paid": str(total_paid),
-                        "outstanding_amount": str(
-                            summary.outstanding_amount
-                        ),
-                    },
-                )
+        except IntegrityError:
+            # Same receipt number saved by another request at the same moment.
+            return CustomResponse.errorResponse(
+                description="Receipt number already exists."
+            )
 
-                return CustomResponse.successResponse(
-                    description="Student fee payment recorded successfully.",
-                    data={
-                        "student_id": str(student.id),
-                        "receipt_number": receipt_number,
-                        "payment_amount": str(payment_amount),
-                        "payments": created_payments,
-                        "fee_summary": {
-                            "total_fee": str(summary.total_fee),
-                            "total_concession": str(
-                                summary.total_concession
-                            ),
-                            "total_late_fee": str(
-                                summary.total_late_fee
-                            ),
-                            "total_paid": str(summary.total_paid),
-                            "outstanding_amount": str(
-                                summary.outstanding_amount
-                            ),
-                        },
-                    },
-                )
-
-        except ValueError as e:
+        except ValueError as exc:
             application_logger.warning(
                 "student_fee_payment_validation_failed",
-                extra={
-                    "school_id": str(school.id),
-                    "student_id": str(student_id),
-                    "error": str(e),
-                },
+                school_id=str(school.id),
+                student_id=str(student.id),
+                receipt_number=receipt_number,
+                error=str(exc),
             )
 
-            return CustomResponse.errorResponse(
-                description=str(e)
-            )
+            return CustomResponse.errorResponse(description=str(exc))
 
         except Exception:
             application_logger.exception(
                 "student_fee_payment_failed",
-                extra={
-                    "school_id": str(school.id),
-                    "student_id": str(student_id),
-                    "receipt_number": receipt_number,
-                },
+                school_id=str(school.id),
+                student_id=str(student.id),
+                receipt_number=receipt_number,
             )
 
             return CustomResponse.errorResponse(
                 description="Failed to record student fee payment."
             )
+
+        application_logger.info(
+            "student_fee_payment_completed",
+            school_id=str(school.id),
+            student_id=str(student.id),
+            receipt_number=receipt_number,
+            payment_mode=payment_mode,
+            utr_number=references["utr_number"],
+            total_payment=str(payment_amount),
+            payment_count=len(created_payments),
+            outstanding_amount=str(summary.outstanding_amount),
+            collected_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            description="Student fee payment recorded successfully.",
+            data={
+                "student_id": str(student.id),
+                "student_name": student.name,
+                "receipt_number": receipt_number,
+                "payment_amount": str(payment_amount),
+                "payment_mode": payment_mode,
+                "payment_date": parsed_payment_date.isoformat(),
+                "utr_number": references["utr_number"],
+                "transaction_id": references["transaction_id"],
+                "cheque_number": references["cheque_number"],
+                "cheque_date": (
+                    references["cheque_date"].isoformat()
+                    if references["cheque_date"] else None
+                ),
+                "bank_name": references["bank_name"],
+                "payments": created_payments,
+                "fee_summary": {
+                    "total_fee": str(summary.total_fee),
+                    "total_concession": str(summary.total_concession),
+                    "total_late_fee": str(summary.total_late_fee),
+                    "total_paid": str(summary.total_paid),
+                    "outstanding_amount": str(summary.outstanding_amount),
+                },
+            },
+        )
         
-        
+
+
+class StudentFeePaymentUpdateAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "student_fee_payment.update"
+
+    LOOKUP_FIELDS = {"receipt_number", "payment_id"}
+
+    EDITABLE_FIELDS = {
+        "new_receipt_number",
+        "payment_mode",
+        "payment_date",
+        "utr_number",
+        "transaction_id",
+        "cheque_number",
+        "cheque_date",
+        "bank_name",
+        "gateway_name",
+        "remarks",
+    }
+
+    def put(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(
+                description="School not found."
+            )
+
+        # Find the payment by receipt_number OR payment_id.
+        # payment_id is for rows that have no receipt number (or when
+        # the frontend only has the row id from the payments list).
+        receipt_number = str(request.data.get("receipt_number") or "").strip()
+        payment_id_input = request.data.get("payment_id")
+        payment_uuid = parse_uuid(payment_id_input)
+
+        application_logger.info(
+            "student_fee_payment_update_requested",
+            school_id=str(school.id),
+            receipt_number=receipt_number,
+            payment_id=str(payment_id_input) if payment_id_input else None,
+            fields=sorted(set(request.data.keys()) - self.LOOKUP_FIELDS),
+            requested_by=str(request.user.id),
+        )
+
+        if payment_id_input and payment_uuid is None:
+            return CustomResponse.errorResponse(
+                description="Invalid payment ID."
+            )
+
+        if not receipt_number and payment_uuid is None:
+            return CustomResponse.errorResponse(
+                description="Receipt number or payment ID is required."
+            )
+
+        # --------------------------------------------------
+        # Allowed fields only
+        # --------------------------------------------------
+        update_keys = set(request.data.keys()) - self.LOOKUP_FIELDS
+
+        if not update_keys:
+            return CustomResponse.errorResponse(
+                description="Provide at least one field to update."
+            )
+
+        invalid_fields = update_keys - self.EDITABLE_FIELDS
+
+        if invalid_fields:
+            return CustomResponse.errorResponse(
+                description=(
+                    f"Fields cannot be updated: "
+                    f"{', '.join(sorted(invalid_fields))}. "
+                    f"Allowed: {', '.join(sorted(self.EDITABLE_FIELDS))}."
+                )
+            )
+
+        changes = {}
+
+        # --------------------------------------------------
+        # Validate each field that was sent
+        # --------------------------------------------------
+        if "new_receipt_number" in update_keys:
+            new_receipt_number = str(
+                request.data.get("new_receipt_number") or ""
+            ).strip()
+
+            if not new_receipt_number:
+                return CustomResponse.errorResponse(
+                    description="New receipt number cannot be empty."
+                )
+
+            if len(new_receipt_number) > 50:
+                return CustomResponse.errorResponse(
+                    description="Receipt number can be at most 50 characters."
+                )
+
+            # Same-as-current is dropped later, once the row is loaded.
+            changes["receipt_number"] = new_receipt_number
+
+        if "payment_mode" in update_keys:
+            payment_mode = request.data.get("payment_mode")
+
+            if payment_mode not in StudentFeePayment.PaymentMode.values:
+                return CustomResponse.errorResponse(
+                    description=(
+                        "Invalid payment mode. Use "
+                        f"{', '.join(StudentFeePayment.PaymentMode.values)}."
+                    )
+                )
+
+            changes["payment_mode"] = payment_mode
+
+        if "payment_date" in update_keys:
+            parsed_payment_date = parse_datetime(
+                str(request.data.get("payment_date") or "")
+            )
+
+            if (
+                parsed_payment_date is None
+                or timezone.is_naive(parsed_payment_date)
+            ):
+                return CustomResponse.errorResponse(
+                    description=(
+                        "Payment date must be valid and include a timezone."
+                    )
+                )
+
+            if parsed_payment_date > timezone.now():
+                return CustomResponse.errorResponse(
+                    description="Payment date cannot be in the future."
+                )
+
+            changes["payment_date"] = parsed_payment_date
+
+        # Optional text fields: empty string / null clears the value.
+        # (utr / transaction / cheque fields are validated later against
+        #  the final payment mode.)
+        for field, max_length in (
+            ("gateway_name", 50),
+            ("remarks", None),
+        ):
+            if field not in update_keys:
+                continue
+
+            value = request.data.get(field)
+            value = str(value).strip() if value not in (None, "") else None
+
+            if value and max_length and len(value) > max_length:
+                return CustomResponse.errorResponse(
+                    description=f"{field} can be at most {max_length} characters."
+                )
+
+            changes[field] = value
+
+        reference_keys = update_keys & set(REFERENCE_FIELDS)
+
+        if not changes and not reference_keys:
+            return CustomResponse.errorResponse(
+                description="Nothing to update."
+            )
+
+        # --------------------------------------------------
+        # Update all rows of this payment together
+        # --------------------------------------------------
+        try:
+            with transaction.atomic():
+
+                base_queryset = (
+                    StudentFeePayment.objects
+                    .select_for_update()
+                    .select_related("student_fee__student")
+                    .order_by("created_at", "id")
+                )
+
+                if payment_uuid is not None:
+                    anchor = base_queryset.filter(
+                        id=payment_uuid,
+                        school=school,
+                    ).first()
+
+                    if anchor is None:
+                        return CustomResponse.errorResponse(
+                            description="Payment not found."
+                        )
+
+                    current_receipt = (anchor.receipt_number or "").strip()
+
+                    # A row WITH a receipt is part of a collection:
+                    # edit all its rows together. A row WITHOUT a
+                    # receipt can only be edited on its own.
+                    payments = (
+                        list(base_queryset.filter(
+                            school=school,
+                            receipt_number=anchor.receipt_number,
+                        ))
+                        if current_receipt
+                        else [anchor]
+                    )
+                else:
+                    current_receipt = receipt_number
+                    payments = list(base_queryset.filter(
+                        school=school,
+                        receipt_number=receipt_number,
+                    ))
+
+                if not payments:
+                    return CustomResponse.errorResponse(
+                        description="Payment not found."
+                    )
+
+                if changes.get("receipt_number") == current_receipt:
+                    changes.pop("receipt_number")
+
+                if any(payment.is_cancelled for payment in payments):
+                    return CustomResponse.errorResponse(
+                        description="Cancelled payments cannot be edited."
+                    )
+
+                # ------------------------------------------
+                # Reference fields: validate the FINAL state
+                # ------------------------------------------
+                first = payments[0]
+                final_mode = changes.get("payment_mode", first.payment_mode)
+
+                if "payment_mode" in changes or reference_keys:
+                    merged = {
+                        field: (
+                            request.data.get(field)
+                            if field in reference_keys
+                            else getattr(first, field)
+                        )
+                        for field in REFERENCE_FIELDS
+                    }
+
+                    references, reference_error = validate_payment_references(
+                        final_mode,
+                        merged,
+                    )
+
+                    if reference_error:
+                        return CustomResponse.errorResponse(
+                            description=reference_error
+                        )
+
+                    for field, value in references.items():
+                        if getattr(first, field) != value:
+                            changes[field] = value
+
+                    if (
+                        "utr_number" in changes
+                        and utr_used_by_other_payment(
+                            school,
+                            changes["utr_number"],
+                            exclude_payment_ids=[p.id for p in payments],
+                        )
+                    ):
+                        return CustomResponse.errorResponse(
+                            description=(
+                                "This UTR number is already recorded "
+                                "for another payment."
+                            )
+                        )
+
+                if not changes:
+                    return CustomResponse.errorResponse(
+                        description="Nothing to update. Values are the same."
+                    )
+
+                old_values = {
+                    field: (
+                        str(getattr(first, field))
+                        if getattr(first, field) is not None
+                        else None
+                    )
+                    for field in changes
+                }
+
+                if (
+                    "receipt_number" in changes
+                    and StudentFeePayment.objects.filter(
+                        school=school,
+                        receipt_number=changes["receipt_number"],
+                    ).exists()
+                ):
+                    return CustomResponse.errorResponse(
+                        description="New receipt number already exists."
+                    )
+
+                for payment in payments:
+                    for field, value in changes.items():
+                        setattr(payment, field, value)
+
+                    payment.save(
+                        update_fields=[*changes.keys(), "updated_at"]
+                    )
+
+        except IntegrityError:
+            # Another request took the same receipt number at the same time.
+            return CustomResponse.errorResponse(
+                description="New receipt number already exists."
+            )
+
+        except Exception:
+            application_logger.exception(
+                "student_fee_payment_update_failed",
+                school_id=str(school.id),
+                receipt_number=receipt_number,
+                payment_id=str(payment_uuid) if payment_uuid else None,
+                requested_by=str(request.user.id),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Failed to update student fee payment."
+            )
+
+        student = first.student_fee.student
+
+        # Money record edited: keep before/after in the audit log.
+        audit_logger.info(
+            "student_fee_payment_edited",
+            school_id=str(school.id),
+            receipt_number=first.receipt_number,
+            student_id=str(student.id),
+            old_values=old_values,
+            new_values={
+                field: (str(value) if value is not None else None)
+                for field, value in changes.items()
+            },
+            edited_by=str(request.user.id),
+        )
+
+        application_logger.info(
+            "student_fee_payment_updated",
+            school_id=str(school.id),
+            old_receipt_number=current_receipt or None,
+            receipt_number=first.receipt_number,
+            student_id=str(student.id),
+            updated_fields=sorted(changes.keys()),
+            rows_updated=len(payments),
+            updated_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            description="Student fee payment updated successfully.",
+            data={
+                "student_id": str(student.id),
+                "student_name": student.name,
+                "receipt_number": first.receipt_number,
+                "payment_mode": first.payment_mode,
+                "payment_date": first.payment_date.isoformat(),
+                "utr_number": first.utr_number,
+                "transaction_id": first.transaction_id,
+                "cheque_number": first.cheque_number,
+                "cheque_date": (
+                    first.cheque_date.isoformat() if first.cheque_date else None
+                ),
+                "bank_name": first.bank_name,
+                "gateway_name": first.gateway_name,
+                "remarks": first.remarks,
+                "total_amount": str(
+                    sum((payment.amount for payment in payments), Decimal("0.00"))
+                ),
+                "updated_fields": sorted(changes.keys()),
+                "payments": [
+                    {
+                        "payment_id": str(payment.id),
+                        "student_fee_id": str(payment.student_fee_id),
+                        "amount": str(payment.amount),
+                    }
+                    for payment in payments
+                ],
+            },
+        )
+
+
 class StudentFeePaymentListAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_fee_payment.view"

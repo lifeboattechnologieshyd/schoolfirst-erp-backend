@@ -433,12 +433,14 @@ class StudentFeePayment(AuditModel):
         CHEQUE = "CHEQUE", "Cheque"
         ONLINE = "ONLINE", "Online"
         NEFT = "NEFT", "NEFT"
+        IMPS = "IMPS", "IMPS"
+        RTGS = "RTGS", "RTGS"
 
     id = models.UUIDField(
-        primary_key=True,
-        default=uuid.uuid4,
-        editable=False,
-    )
+            primary_key=True,
+            default=uuid.uuid4,
+            editable=False,
+        )
 
     school = models.ForeignKey(
         School,
@@ -456,9 +458,31 @@ class StudentFeePayment(AuditModel):
         max_length=50,
     )
 
+    utr_number = models.CharField(
+        max_length=22,
+        null=True,
+        blank=True,
+    )
+
     amount = models.DecimalField(
         max_digits=12,
         decimal_places=2,
+    )
+    cheque_number = models.CharField(
+        max_length=10,
+        null=True,
+        blank=True,
+    )
+
+    cheque_date = models.DateField(
+        null=True,
+        blank=True,
+    )
+
+    bank_name = models.CharField(
+        max_length=100,
+        null=True,
+        blank=True,
     )
 
     payment_mode = models.CharField(
@@ -507,15 +531,13 @@ class StudentFeePayment(AuditModel):
 
         constraints = [
             models.UniqueConstraint(
-                fields=[
-                    "school",
-                    "receipt_number",
-                ],
-                name="unique_school_receipt_number",
-            )
+                fields=["school", "receipt_number", "student_fee"],
+                name="unique_school_receipt_student_fee",
+            ),
         ]
 
         indexes = [
+            models.Index(fields=["school", "utr_number"]),
             models.Index(
                 fields=["student_fee"],
             ),
