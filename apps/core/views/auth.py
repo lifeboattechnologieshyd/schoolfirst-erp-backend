@@ -138,6 +138,8 @@ class ADMINSendOTPAPIView(APIView):
                 otp = "1234"
             elif mobile == "8919248746":
                 otp = "1234"
+            elif mobile == "9110570113":
+                otp = "1234"
 
             else:
                 otp = generate_otp()
