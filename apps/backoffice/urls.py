@@ -53,7 +53,7 @@ from apps.backoffice.views.fee import CreateFeeTypeAPIView, FeeTypeListAPIView, 
     UpdateFeeConcessionAPIView, CreateStudentFeeAssignmentAPIView, StudentFeeAssignmentListAPIView, \
     StudentFeeListAPIView, StudentFeeDetailAPIView, GenerateStudentFeesAPIView, FeePlanCreateAPIView, \
     FeePlanListAPIView, FeePlanUpdateAPIView, AddFeeCollectionPlansAPIView, StudentFeePaymentCreateAPIView, \
-    StudentFeePaymentListAPIView
+    StudentFeePaymentListAPIView, StudentFeePaymentUpdateAPIView
 from apps.backoffice.views.feedback import FeedbackCategoryCreateAPIView, FeedbackCategoryListAPIView, \
     FeedbackCategoryUpdateAPIView, FeedbackListAPIView, FeedbackResponseCreateAPIView, FeedbackStatusUpdateAPIView
 from apps.backoffice.views.feels import FeelsUpdateAPIView, FeelsDeleteAPIView, FeelsCreateAPIView, FeelsListAPIView
@@ -374,6 +374,8 @@ urlpatterns = [
     path("generate-student-fees",GenerateStudentFeesAPIView.as_view(),),
 
     path("collect/fee",StudentFeePaymentCreateAPIView.as_view(),),
+
+    path("collect/fee/edit",StudentFeePaymentUpdateAPIView.as_view()),
 
     path("fee/payments",StudentFeePaymentListAPIView.as_view(),),
 

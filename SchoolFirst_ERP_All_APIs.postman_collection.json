@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "73e85003-065c-4dfe-8e27-412e7d459bc6",
+    "_postman_id": "47868295-91e1-4940-872d-ad483594f4ab",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -12525,6 +12525,46 @@
           }
         },
         {
+          "name": "Student Fee Payment Update [PUT]",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/collect/fee/edit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "collect",
+                "fee",
+                "edit"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payment_id\": \"{{paymentId}}\",\n  \"payment_mode\": \"Sample payment mode\",\n  \"gateway_name\": \"Sample gateway name\",\n  \"remarks\": \"Sample remarks\",\n  \"receipt_number\": 1,\n  \"payment_date\": \"2026-11-26\",\n  \"new_receipt_number\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: StudentFeePaymentUpdateAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.update\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
           "name": "Student Fee Payment List [GET]",
           "request": {
             "method": "GET",
@@ -21578,6 +21618,11 @@
     },
     {
       "key": "studentFeeId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "paymentId",
       "value": "",
       "type": "string"
     },
