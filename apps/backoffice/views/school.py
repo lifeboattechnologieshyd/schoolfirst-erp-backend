@@ -8269,6 +8269,7 @@ def banner_data(banner):
             if banner.branch
             else None
         ),
+        "placement":banner.placement,
         "is_active": banner.is_active,
         "created_at": banner.created_at,
     }
@@ -8417,6 +8418,11 @@ class BannerListAPIView(APIView):
 
             banners = banners.order_by("-created_at")
 
+            placement = params.get("placement")
+            if placement not in (None, ""):
+                banners = banners.filter(placement=placement)
+
+
             total = banners.count()
 
             paginator = self.pagination_class()
@@ -8495,6 +8501,9 @@ class BannerUpdateAPIView(APIView):
             if "is_active" in data:
                 banner.is_active = parse_bool(data.get("is_active"))
                 updated_fields.append("is_active")
+            if "placement" in data:
+                banner.placement = data.get("placement")
+                updated_fields.append("placement")
 
             if not updated_fields:
                 return CustomResponse.errorResponse(
