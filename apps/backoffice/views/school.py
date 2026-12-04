@@ -8349,6 +8349,7 @@ class BannerCreateAPIView(APIView):
                 school=school,
                 branch=branch,
                 image=image,
+                placement=placement,
                 is_active=parse_bool(data.get("is_active", True)),
 
 
@@ -8502,7 +8503,17 @@ class BannerUpdateAPIView(APIView):
                 banner.is_active = parse_bool(data.get("is_active"))
                 updated_fields.append("is_active")
             if "placement" in data:
-                banner.placement = data.get("placement")
+                placement = data.get("placement")
+
+                if placement not in SchoolBanner.Placement.values:
+                    return CustomResponse.errorResponse(
+                        description=(
+                                "placement must be one of: "
+                                + ", ".join(SchoolBanner.Placement.values)
+                        )
+                    )
+
+                banner.placement = placement
                 updated_fields.append("placement")
 
             if not updated_fields:
