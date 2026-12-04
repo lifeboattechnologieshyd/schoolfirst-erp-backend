@@ -1490,6 +1490,10 @@ class SchoolBanner(AuditModel):
     objects = SoftDeleteManager()
     all_objects = models.Manager()
 
+    class Placement(models.TextChoices):
+        ADMIN_DASHBOARD = "ADMIN_DASHBOARD", "Admin Dashboard"
+        PARENT_APP = "PARENT_APP", "Parent App"
+
     id = models.UUIDField(
         primary_key=True,
         default=uuid.uuid4,
@@ -1514,6 +1518,11 @@ class SchoolBanner(AuditModel):
     image = models.CharField(
         max_length=500,
     )
+    placement = models.CharField(
+        max_length=30,
+        choices=Placement.choices,
+        default=Placement.PARENT_APP,
+    )
 
     is_active = models.BooleanField(
         default=True,
@@ -1524,8 +1533,8 @@ class SchoolBanner(AuditModel):
         ordering = ["-created_at"]
         indexes = [
             models.Index(
-                fields=["school", "is_active",],
-                name="school_banner_active_idx",
+                fields=["school", "placement", "is_active"],
+                name="school_banner_place_idx",
             ),
         ]
 
