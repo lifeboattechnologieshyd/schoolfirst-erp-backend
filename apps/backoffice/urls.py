@@ -61,7 +61,7 @@ from apps.backoffice.views.gallery import GalleryCategoryAPIView, GalleryCreateA
     GalleryUpdateAPIView, GalleryDeleteAPIView, GalleryImageDeleteAPIView, \
     GalleryVideoDeleteAPIView, DeletedGalleryMediaAPIView
 from apps.backoffice.views.homework import CreateHomeworkAPIView, HomeworkListAPIView, HomeworkUpdateAPIView, \
-    TeacherHomeworkSubmissionListAPIView, TeacherCheckHomeworkAPIView
+    TeacherHomeworkSubmissionListAPIView, TeacherCheckHomeworkAPIView, AdminCreateHomeworkAPIView
 from apps.backoffice.views.leads import \
     SchoolLeadRequestOTPAPIView, SchoolLeadListAPIView, SchoolLeadVerifyOTPAPIView
 from apps.backoffice.views.messaging import TeacherInboxAPIView, TeacherConversationParentAPIView, \
@@ -447,6 +447,8 @@ urlpatterns = [
     # ====================================
 
     path("homework/create",CreateHomeworkAPIView.as_view(),),
+
+    path("admin/homework/create",AdminCreateHomeworkAPIView.as_view()),
 
     path("homework",HomeworkListAPIView.as_view(),),
 
