@@ -5930,7 +5930,6 @@ class FeePlanInstallmentUpdateAPIView(APIView):
             )
 
 
-
 SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
 ZERO = Decimal("0.00")
 MAX_PAYMENT_PARTS = 5
@@ -6186,7 +6185,10 @@ class StudentFeePaymentCreateAPIView(APIView):
                 # collect against the same balance at the same time.
                 student_fees = list(
                     StudentFee.objects
-                    .select_for_update()
+                    # Lock only student_fees rows: the year filter LEFT JOINs
+                    # nullable fee_template / transport_fee_rule, and
+                    # PostgreSQL cannot lock the nullable side of a join.
+                    .select_for_update(of=("self",))
                     .filter(year_filter, school=school, student=student)
                     .exclude(status=StudentFee.Status.WAIVED)
                     .order_by("due_date", "created_at", "id")
@@ -6451,6 +6453,7 @@ class StudentFeePaymentCreateAPIView(APIView):
                 },
             },
         )
+
 
         
 
