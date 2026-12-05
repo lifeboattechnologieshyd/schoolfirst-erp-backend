@@ -6028,10 +6028,10 @@ class StudentFeePaymentCreateAPIView(APIView):
                 description="Valid student ID is required."
             )
 
-        if not receipt_number:
-            return CustomResponse.errorResponse(
-                description="Receipt number is required."
-            )
+        # if not receipt_number:
+        #     return CustomResponse.errorResponse(
+        #         description="Receipt number is required."
+        #     )
 
         if len(receipt_number) > 50:
             return CustomResponse.errorResponse(
