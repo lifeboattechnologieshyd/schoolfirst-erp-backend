@@ -53,7 +53,7 @@ from apps.backoffice.views.fee import CreateFeeTypeAPIView, FeeTypeListAPIView, 
     UpdateFeeConcessionAPIView, CreateStudentFeeAssignmentAPIView, StudentFeeAssignmentListAPIView, \
     StudentFeeListAPIView, StudentFeeDetailAPIView, GenerateStudentFeesAPIView, FeePlanCreateAPIView, \
     FeePlanListAPIView, FeePlanUpdateAPIView, AddFeeCollectionPlansAPIView, StudentFeePaymentCreateAPIView, \
-    StudentFeePaymentListAPIView
+    StudentFeePaymentListAPIView, StudentFeePaymentUpdateAPIView
 from apps.backoffice.views.feedback import FeedbackCategoryCreateAPIView, FeedbackCategoryListAPIView, \
     FeedbackCategoryUpdateAPIView, FeedbackListAPIView, FeedbackResponseCreateAPIView, FeedbackStatusUpdateAPIView
 from apps.backoffice.views.feels import FeelsUpdateAPIView, FeelsDeleteAPIView, FeelsCreateAPIView, FeelsListAPIView
@@ -61,7 +61,7 @@ from apps.backoffice.views.gallery import GalleryCategoryAPIView, GalleryCreateA
     GalleryUpdateAPIView, GalleryDeleteAPIView, GalleryImageDeleteAPIView, \
     GalleryVideoDeleteAPIView, DeletedGalleryMediaAPIView
 from apps.backoffice.views.homework import CreateHomeworkAPIView, HomeworkListAPIView, HomeworkUpdateAPIView, \
-    TeacherHomeworkSubmissionListAPIView, TeacherCheckHomeworkAPIView
+    TeacherHomeworkSubmissionListAPIView, TeacherCheckHomeworkAPIView, AdminCreateHomeworkAPIView
 from apps.backoffice.views.leads import \
     SchoolLeadRequestOTPAPIView, SchoolLeadListAPIView, SchoolLeadVerifyOTPAPIView
 from apps.backoffice.views.messaging import TeacherInboxAPIView, TeacherConversationParentAPIView, \
@@ -375,6 +375,8 @@ urlpatterns = [
 
     path("collect/fee",StudentFeePaymentCreateAPIView.as_view(),),
 
+    path("collect/fee/edit",StudentFeePaymentUpdateAPIView.as_view()),
+
     path("fee/payments",StudentFeePaymentListAPIView.as_view(),),
 
     # ===================================
@@ -447,6 +449,8 @@ urlpatterns = [
     # ====================================
 
     path("homework/create",CreateHomeworkAPIView.as_view(),),
+
+    path("admin/homework/create",AdminCreateHomeworkAPIView.as_view()),
 
     path("homework",HomeworkListAPIView.as_view(),),
 

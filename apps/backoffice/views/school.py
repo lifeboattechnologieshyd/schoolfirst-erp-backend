@@ -8269,6 +8269,7 @@ def banner_data(banner):
             if banner.branch
             else None
         ),
+        "placement":banner.placement,
         "is_active": banner.is_active,
         "created_at": banner.created_at,
     }
@@ -8348,6 +8349,7 @@ class BannerCreateAPIView(APIView):
                 school=school,
                 branch=branch,
                 image=image,
+                placement=placement,
                 is_active=parse_bool(data.get("is_active", True)),
 
 
@@ -8416,6 +8418,11 @@ class BannerListAPIView(APIView):
                 banners = banners.filter(branch_id=branch_uuid)
 
             banners = banners.order_by("-created_at")
+
+            placement = params.get("placement")
+            if placement not in (None, ""):
+                banners = banners.filter(placement=placement)
+
 
             total = banners.count()
 
@@ -8495,6 +8502,19 @@ class BannerUpdateAPIView(APIView):
             if "is_active" in data:
                 banner.is_active = parse_bool(data.get("is_active"))
                 updated_fields.append("is_active")
+            if "placement" in data:
+                placement = data.get("placement")
+
+                if placement not in SchoolBanner.Placement.values:
+                    return CustomResponse.errorResponse(
+                        description=(
+                                "placement must be one of: "
+                                + ", ".join(SchoolBanner.Placement.values)
+                        )
+                    )
+
+                banner.placement = placement
+                updated_fields.append("placement")
 
             if not updated_fields:
                 return CustomResponse.errorResponse(

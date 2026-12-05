@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "d06a323c-76cb-4f41-81aa-b48ddcd42893",
+    "_postman_id": "726e344d-030e-4c7c-a6a8-615eda43d396",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -12514,14 +12514,54 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"student_id\": \"{{kidId}}\",\n  \"receipt_number\": 1,\n  \"amount\": 1,\n  \"payment_mode\": \"Sample payment mode\",\n  \"payment_date\": \"2026-11-26\",\n  \"transaction_id\": \"{{transactionId}}\",\n  \"gateway_name\": \"Sample gateway name\",\n  \"remarks\": \"Sample remarks\"\n}",
+              "raw": "{\n  \"student_id\": \"{{kidId}}\",\n  \"payment_date\": \"2026-11-26\",\n  \"payments\": [\n    {\n      \"payment_mode\": \"Sample payment mode\",\n      \"amount\": 1,\n      \"gateway_name\": \"Sample gateway name\"\n    }\n  ],\n  \"receipt_number\": 1,\n  \"remarks\": \"Sample remarks\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
                 }
               }
             },
-            "description": "View: StudentFeePaymentCreateAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.create\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: StudentFeePaymentCreateAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.create\nPOST collect/fee\n\nOne collection = one collection_number (+ optional receipt_number),\none or more payment parts\n(each with its own mode). The total is allocated to the student's\noldest outstanding fees first, part by part (in the order sent).\nOne StudentFeePayment row is created per (fee, part).\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Student Fee Payment Update [PUT]",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/collect/fee/edit",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "collect",
+                "fee",
+                "edit"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payment_id\": \"{{paymentId}}\",\n  \"part_mode\": \"Sample part mode\",\n  \"payment_mode\": \"Sample payment mode\",\n  \"new_receipt_number\": 1,\n  \"remarks\": \"Sample remarks\",\n  \"gateway_name\": \"Sample gateway name\",\n  \"collection_number\": 1,\n  \"receipt_number\": 1,\n  \"payment_date\": \"2026-11-26\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: StudentFeePaymentUpdateAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.update\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -12562,6 +12602,11 @@
                   "disabled": true
                 },
                 {
+                  "key": "collection_number",
+                  "value": "1",
+                  "disabled": true
+                },
+                {
                   "key": "payment_mode",
                   "value": "Sample payment mode",
                   "disabled": true
@@ -12575,10 +12620,15 @@
                   "key": "end_date",
                   "value": "2026-11-26",
                   "disabled": true
+                },
+                {
+                  "key": "group_by",
+                  "value": "Sample group by",
+                  "disabled": true
                 }
               ]
             },
-            "description": "View: StudentFeePaymentListAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.view\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: StudentFeePaymentListAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.view\nGET fee/payments?page=1&page_size=20\n\nRow view (default):        one page = page_size payment rows\ngroup_by=collection:       one page = page_size COLLECTIONS\n                           (a collection is never split across pages)\n\n`total` (top level) = number of rows / collections across all pages.\n`data.total_amount` = sum of the whole filtered result, not just the page.\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -13694,7 +13744,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"section_ids\": [\n    \"{{sectionId}}\"\n  ],\n  \"status\": \"ACTIVE\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"subject_id\": \"{{subjectId}}\",\n  \"teacher_id\": \"{{teacherId}}\",\n  \"attachments\": [],\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"assigned_date\": \"2026-11-26\",\n  \"due_date\": \"2026-11-26\"\n}",
+              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"section_ids\": [\n    \"{{sectionId}}\"\n  ],\n  \"status\": \"ACTIVE\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"subject_id\": \"{{subjectId}}\",\n  \"attachments\": [],\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"assigned_date\": \"2026-11-26\",\n  \"due_date\": \"2026-11-26\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -13702,6 +13752,46 @@
               }
             },
             "description": "View: CreateHomeworkAPIView (apps.backoffice.views.homework)\nPermission: homework.create\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Admin Create Homework [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/admin/homework/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "admin",
+                "homework",
+                "create"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"teacher_id\": \"{{teacherId}}\",\n  \"branch_id\": \"{{branchId}}\",\n  \"section_ids\": [\n    \"{{sectionId}}\"\n  ],\n  \"status\": \"ACTIVE\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"subject_id\": \"{{subjectId}}\",\n  \"attachments\": [],\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"assigned_date\": \"2026-11-26\",\n  \"due_date\": \"2026-11-26\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: AdminCreateHomeworkAPIView (apps.backoffice.views.homework)\nPermission: homework.create_on_behalf\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -17103,6 +17193,11 @@
                   "key": "branch_id",
                   "value": "{{branchId}}",
                   "disabled": true
+                },
+                {
+                  "key": "placement",
+                  "value": "Sample placement",
+                  "disabled": true
                 }
               ]
             },
@@ -17144,7 +17239,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"image\": \"https://example.com/file.png\",\n  \"branch_id\": \"{{branchId}}\",\n  \"is_active\": false\n}",
+              "raw": "{\n  \"image\": \"https://example.com/file.png\",\n  \"branch_id\": \"{{branchId}}\",\n  \"is_active\": false,\n  \"placement\": \"Sample placement\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -21537,7 +21632,7 @@
       "type": "string"
     },
     {
-      "key": "transactionId",
+      "key": "paymentId",
       "value": "",
       "type": "string"
     },

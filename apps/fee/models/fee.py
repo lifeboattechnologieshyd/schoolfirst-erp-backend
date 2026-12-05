@@ -433,12 +433,14 @@ class StudentFeePayment(AuditModel):
         CHEQUE = "CHEQUE", "Cheque"
         ONLINE = "ONLINE", "Online"
         NEFT = "NEFT", "NEFT"
+        IMPS = "IMPS", "IMPS"
+        RTGS = "RTGS", "RTGS"
 
     id = models.UUIDField(
-        primary_key=True,
-        default=uuid.uuid4,
-        editable=False,
-    )
+            primary_key=True,
+            default=uuid.uuid4,
+            editable=False,
+        )
 
     school = models.ForeignKey(
         School,
@@ -454,11 +456,41 @@ class StudentFeePayment(AuditModel):
 
     receipt_number = models.CharField(
         max_length=50,
+        null=True,
+        blank=True,
+    )
+    collection_number = models.CharField(
+        max_length=30,
+        null=True,
+        blank=True,
+        db_index=True,
+    )
+
+    utr_number = models.CharField(
+        max_length=22,
+        null=True,
+        blank=True,
     )
 
     amount = models.DecimalField(
         max_digits=12,
         decimal_places=2,
+    )
+    cheque_number = models.CharField(
+        max_length=10,
+        null=True,
+        blank=True,
+    )
+
+    cheque_date = models.DateField(
+        null=True,
+        blank=True,
+    )
+
+    bank_name = models.CharField(
+        max_length=100,
+        null=True,
+        blank=True,
     )
 
     payment_mode = models.CharField(
@@ -506,28 +538,22 @@ class StudentFeePayment(AuditModel):
         db_table = "student_fee_payments"
 
         constraints = [
+            # Unchanged in phase 1 (PostgreSQL treats NULL receipt numbers
+            # as distinct, so rows without a receipt never clash).
             models.UniqueConstraint(
-                fields=[
-                    "school",
-                    "receipt_number",
-                ],
-                name="unique_school_receipt_number",
-            )
+                fields=["school", "receipt_number", "student_fee", "payment_mode"],
+                name="unique_school_receipt_fee_mode",
+            ),
         ]
 
         indexes = [
-            models.Index(
-                fields=["student_fee"],
-            ),
-            models.Index(
-                fields=["payment_date"],
-            ),
-            models.Index(
-                fields=["transaction_id"],
-            ),
-            models.Index(
-                fields=["is_cancelled"],
-            ),
+            models.Index(fields=["school", "collection_number"]),    # new
+            models.Index(fields=["school", "receipt_number"]),
+            models.Index(fields=["school", "utr_number"]),
+            models.Index(fields=["student_fee"]),
+            models.Index(fields=["payment_date"]),
+            models.Index(fields=["transaction_id"]),
+            models.Index(fields=["is_cancelled"]),
         ]
 
 
