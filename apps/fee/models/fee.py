@@ -531,25 +531,18 @@ class StudentFeePayment(AuditModel):
 
         constraints = [
             models.UniqueConstraint(
-                fields=["school", "receipt_number", "student_fee"],
-                name="unique_school_receipt_student_fee",
+                fields=["school", "receipt_number", "student_fee", "payment_mode"],
+                name="unique_school_receipt_fee_mode",
             ),
         ]
 
         indexes = [
+            models.Index(fields=["school", "receipt_number"]),  # receipt lookups (edit / list)
             models.Index(fields=["school", "utr_number"]),
-            models.Index(
-                fields=["student_fee"],
-            ),
-            models.Index(
-                fields=["payment_date"],
-            ),
-            models.Index(
-                fields=["transaction_id"],
-            ),
-            models.Index(
-                fields=["is_cancelled"],
-            ),
+            models.Index(fields=["student_fee"]),
+            models.Index(fields=["payment_date"]),
+            models.Index(fields=["transaction_id"]),
+            models.Index(fields=["is_cancelled"]),
         ]
 
 

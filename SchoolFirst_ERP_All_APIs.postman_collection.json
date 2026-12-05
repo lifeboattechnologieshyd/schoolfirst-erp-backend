@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "58dd29da-be17-4467-860b-3fe41f9017c7",
+    "_postman_id": "86d27af0-a0f5-4b18-be04-3d8c45dac8af",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -12514,14 +12514,14 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"student_id\": \"{{kidId}}\",\n  \"amount\": 1,\n  \"payment_mode\": \"Sample payment mode\",\n  \"payment_date\": \"2026-11-26\",\n  \"receipt_number\": 1,\n  \"gateway_name\": \"Sample gateway name\",\n  \"remarks\": \"Sample remarks\"\n}",
+              "raw": "{\n  \"student_id\": \"{{kidId}}\",\n  \"payment_date\": \"2026-11-26\",\n  \"payments\": [\n    {\n      \"payment_mode\": \"Sample payment mode\",\n      \"amount\": 1,\n      \"gateway_name\": \"Sample gateway name\"\n    }\n  ],\n  \"receipt_number\": 1,\n  \"remarks\": \"Sample remarks\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
                 }
               }
             },
-            "description": "View: StudentFeePaymentCreateAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.create\nPOST collect/fee\n\nOne collection = one receipt_number. The amount is allocated to the\nstudent's oldest outstanding fees first; one StudentFeePayment row is\ncreated per fee, all with the SAME receipt_number and references.\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: StudentFeePaymentCreateAPIView (apps.backoffice.views.fee)\nPermission: student_fee_payment.create\nPOST collect/fee\n\nOne collection = one receipt_number, one or more payment parts\n(each with its own mode). The total is allocated to the student's\noldest outstanding fees first, part by part (in the order sent).\nOne StudentFeePayment row is created per (fee, part).\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -12554,7 +12554,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"payment_id\": \"{{paymentId}}\",\n  \"payment_mode\": \"Sample payment mode\",\n  \"gateway_name\": \"Sample gateway name\",\n  \"remarks\": \"Sample remarks\",\n  \"receipt_number\": 1,\n  \"payment_date\": \"2026-11-26\",\n  \"new_receipt_number\": 1\n}",
+              "raw": "{\n  \"payment_id\": \"{{paymentId}}\",\n  \"part_mode\": \"Sample part mode\",\n  \"payment_mode\": \"Sample payment mode\",\n  \"new_receipt_number\": 1,\n  \"remarks\": \"Sample remarks\",\n  \"gateway_name\": \"Sample gateway name\",\n  \"receipt_number\": 1,\n  \"payment_date\": \"2026-11-26\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -12614,6 +12614,11 @@
                 {
                   "key": "end_date",
                   "value": "2026-11-26",
+                  "disabled": true
+                },
+                {
+                  "key": "group_by",
+                  "value": "Sample group by",
                   "disabled": true
                 }
               ]

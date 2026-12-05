@@ -5932,9 +5932,9 @@ class FeePlanInstallmentUpdateAPIView(APIView):
 
 
 
-
 SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
 ZERO = Decimal("0.00")
+MAX_PAYMENT_PARTS = 5
 
 
 def _fee_payable(fee):
@@ -5950,13 +5950,46 @@ def _fee_outstanding(fee):
     return _fee_payable(fee) - Decimal(str(fee.paid_amount or 0))
 
 
+def _parse_amount(value):
+    """Returns (Decimal, error)."""
+    if value in (None, ""):
+        return None, "amount is required."
+
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None, "Invalid amount."
+
+    if (
+        not amount.is_finite()
+        or amount <= ZERO
+        or amount.as_tuple().exponent < -2
+    ):
+        return None, "Amount must be positive and have at most two decimal places."
+
+    return amount, None
+
+
+def _student_year_filter(academic_year_id):
+    """
+    Fees of the student's academic year.
+    Template fees have fee_template; transport fees have
+    transport_fee_rule (and no fee_template). Match either.
+    """
+    return (
+        Q(fee_template__academic_year_id=academic_year_id)
+        | Q(transport_fee_rule__academic_year_id=academic_year_id)
+    )
+
+
 class StudentFeePaymentCreateAPIView(APIView):
     """
     POST collect/fee
 
-    One collection = one receipt_number. The amount is allocated to the
-    student's oldest outstanding fees first; one StudentFeePayment row is
-    created per fee, all with the SAME receipt_number and references.
+    One collection = one receipt_number, one or more payment parts
+    (each with its own mode). The total is allocated to the student's
+    oldest outstanding fees first, part by part (in the order sent).
+    One StudentFeePayment row is created per (fee, part).
     """
 
     permission_classes = [IsAuthenticated, HasPermission]
@@ -5964,14 +5997,12 @@ class StudentFeePaymentCreateAPIView(APIView):
 
     def post(self, request):
         school = request.school
+        data = request.data
 
-        student_id = request.data.get("student_id")
-        receipt_number = clean_text(request.data.get("receipt_number"))
-        amount = request.data.get("amount")
-        payment_mode = request.data.get("payment_mode")
-        payment_date = request.data.get("payment_date")
-        gateway_name = clean_text(request.data.get("gateway_name"))
-        remarks = clean_text(request.data.get("remarks"))
+        student_id = data.get("student_id")
+        receipt_number = clean_text(data.get("receipt_number"))
+        payment_date = data.get("payment_date")
+        remarks = clean_text(data.get("remarks"))
 
         if school is None:
             return CustomResponse.errorResponse(
@@ -5983,7 +6014,7 @@ class StudentFeePaymentCreateAPIView(APIView):
             school_id=str(school.id),
             student_id=str(student_id),
             receipt_number=receipt_number,
-            payment_mode=payment_mode,
+            split=isinstance(data.get("payments"), list),
             requested_by=str(request.user.id),
         )
 
@@ -6007,58 +6038,102 @@ class StudentFeePaymentCreateAPIView(APIView):
                 description="Receipt number can be at most 50 characters."
             )
 
-        if amount in (None, ""):
-            return CustomResponse.errorResponse(
-                description="Payment amount is required."
-            )
-
-        if not payment_mode:
-            return CustomResponse.errorResponse(
-                description="Payment mode is required."
-            )
-
         # --------------------------------------------------
-        # Amount
+        # Payment parts
         # --------------------------------------------------
-        try:
-            payment_amount = Decimal(str(amount))
-        except (InvalidOperation, ValueError, TypeError):
+        raw_parts = data.get("payments")
+
+        if raw_parts is None:
+            # Old single-mode body: the whole request is one part.
+            raw_parts = [data]
+        elif not isinstance(raw_parts, list) or not raw_parts:
             return CustomResponse.errorResponse(
-                description="Invalid payment amount."
+                description="payments must be a non-empty list."
             )
 
-        if (
-            not payment_amount.is_finite()
-            or payment_amount <= ZERO
-            or payment_amount.as_tuple().exponent < -2
-        ):
+        if len(raw_parts) > MAX_PAYMENT_PARTS:
             return CustomResponse.errorResponse(
-                description=(
-                    "Payment amount must be positive "
-                    "and have at most two decimal places."
+                description=f"A receipt can have at most {MAX_PAYMENT_PARTS} payment parts."
+            )
+
+        parts = []
+        seen_modes = set()
+        seen_utrs = set()
+
+        for index, raw in enumerate(raw_parts, start=1):
+            label = f"Payment {index}" if len(raw_parts) > 1 else "Payment"
+
+            if not isinstance(raw, dict):
+                return CustomResponse.errorResponse(
+                    description=f"{label}: invalid data."
                 )
-            )
 
-        # --------------------------------------------------
-        # Payment mode + references (UTR / cheque / txn id)
-        # --------------------------------------------------
-        if payment_mode not in StudentFeePayment.PaymentMode.values:
-            return CustomResponse.errorResponse(
-                description=(
-                    "Invalid payment mode. Use "
-                    f"{', '.join(StudentFeePayment.PaymentMode.values)}."
+            payment_mode = raw.get("payment_mode")
+
+            if not payment_mode:
+                return CustomResponse.errorResponse(
+                    description=f"{label}: payment mode is required."
                 )
+
+            if payment_mode not in StudentFeePayment.PaymentMode.values:
+                return CustomResponse.errorResponse(
+                    description=(
+                        f"{label}: invalid payment mode. Use "
+                        f"{', '.join(StudentFeePayment.PaymentMode.values)}."
+                    )
+                )
+
+            if payment_mode in seen_modes:
+                return CustomResponse.errorResponse(
+                    description=(
+                        f"{label}: {payment_mode} is already used in this receipt. "
+                        "Combine the amounts or use a separate receipt."
+                    )
+                )
+
+            seen_modes.add(payment_mode)
+
+            amount, amount_error = _parse_amount(raw.get("amount"))
+
+            if amount_error:
+                return CustomResponse.errorResponse(
+                    description=f"{label}: {amount_error}"
+                )
+
+            references, reference_error = validate_payment_references(
+                payment_mode,
+                raw,
             )
 
-        references, reference_error = validate_payment_references(
-            payment_mode,
-            request.data,
-        )
+            if reference_error:
+                return CustomResponse.errorResponse(
+                    description=f"{label}: {reference_error}"
+                )
 
-        if reference_error:
-            return CustomResponse.errorResponse(
-                description=reference_error
-            )
+            utr = references["utr_number"]
+
+            if utr:
+                if utr in seen_utrs:
+                    return CustomResponse.errorResponse(
+                        description=f"{label}: the same UTR number is used twice."
+                    )
+                seen_utrs.add(utr)
+
+            gateway_name = clean_text(raw.get("gateway_name"))
+
+            if gateway_name and len(gateway_name) > 50:
+                return CustomResponse.errorResponse(
+                    description=f"{label}: gateway_name can be at most 50 characters."
+                )
+
+            parts.append({
+                "payment_mode": payment_mode,
+                "amount": amount,
+                "references": references,
+                "gateway_name": gateway_name,
+            })
+
+        payment_amount = sum((part["amount"] for part in parts), ZERO)
 
         # --------------------------------------------------
         # Payment date
@@ -6071,9 +6146,7 @@ class StudentFeePaymentCreateAPIView(APIView):
                 or timezone.is_naive(parsed_payment_date)
             ):
                 return CustomResponse.errorResponse(
-                    description=(
-                        "Payment date must be valid and include a timezone."
-                    )
+                    description="Payment date must be valid and include a timezone."
                 )
 
             if parsed_payment_date > timezone.now():
@@ -6103,6 +6176,7 @@ class StudentFeePaymentCreateAPIView(APIView):
                 description="Student has no academic year assigned."
             )
 
+        year_filter = _student_year_filter(student.academic_year_id)
         today = timezone.now().astimezone(SCHOOL_TIME_ZONE).date()
 
         # --------------------------------------------------
@@ -6116,11 +6190,7 @@ class StudentFeePaymentCreateAPIView(APIView):
                 student_fees = list(
                     StudentFee.objects
                     .select_for_update()
-                    .filter(
-                        school=school,
-                        student=student,
-                        fee_template__academic_year_id=student.academic_year_id,
-                    )
+                    .filter(year_filter, school=school, student=student)
                     .exclude(status=StudentFee.Status.WAIVED)
                     .order_by("due_date", "created_at", "id")
                 )
@@ -6138,26 +6208,34 @@ class StudentFeePaymentCreateAPIView(APIView):
                         description="Receipt number already exists."
                     )
 
-                if utr_used_by_other_payment(
-                    school,
-                    references["utr_number"],
-                ):
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "This UTR number is already recorded "
-                            "for another payment."
+                for utr in seen_utrs:
+                    if utr_used_by_other_payment(school, utr):
+                        return CustomResponse.errorResponse(
+                            description=(
+                                f"UTR number {utr} is already recorded "
+                                "for another payment."
+                            )
                         )
-                    )
 
                 # ------------------------------------------
                 # Outstanding
                 # ------------------------------------------
+                fee_state = []
+
+                for fee in student_fees:
+                    outstanding = _fee_outstanding(fee)
+
+                    if outstanding > ZERO:
+                        fee_state.append({
+                            "fee": fee,
+                            "payable": _fee_payable(fee),
+                            "paid": Decimal(str(fee.paid_amount or 0)),
+                            "outstanding": outstanding,
+                            "allocated": ZERO,
+                        })
+
                 total_outstanding = sum(
-                    (
-                        outstanding
-                        for outstanding in map(_fee_outstanding, student_fees)
-                        if outstanding > ZERO
-                    ),
+                    (state["outstanding"] for state in fee_state),
                     ZERO,
                 )
 
@@ -6169,82 +6247,91 @@ class StudentFeePaymentCreateAPIView(APIView):
                 if payment_amount > total_outstanding:
                     return CustomResponse.errorResponse(
                         description=(
-                            "Payment exceeds the total outstanding "
-                            f"amount of {total_outstanding:.2f}."
+                            f"Payment total {payment_amount:.2f} exceeds the "
+                            f"outstanding amount of {total_outstanding:.2f}."
                         )
                     )
 
                 # ------------------------------------------
-                # Allocate to oldest outstanding fees first
+                # Allocate: part by part, oldest fee first
                 # ------------------------------------------
-                remaining_payment = payment_amount
                 created_payments = []
 
-                for fee in student_fees:
-                    if remaining_payment <= ZERO:
-                        break
+                for part in parts:
+                    remaining = part["amount"]
 
-                    payable = _fee_payable(fee)
-                    paid = Decimal(str(fee.paid_amount or 0))
-                    outstanding = payable - paid
+                    for state in fee_state:
+                        if remaining <= ZERO:
+                            break
 
-                    if outstanding <= ZERO:
+                        if state["outstanding"] <= ZERO:
+                            continue
+
+                        allocated_amount = min(remaining, state["outstanding"])
+
+                        payment = StudentFeePayment.objects.create(
+                            school=school,
+                            student_fee=state["fee"],
+                            receipt_number=receipt_number,
+                            amount=allocated_amount,
+                            payment_mode=part["payment_mode"],
+                            payment_date=parsed_payment_date,
+                            gateway_name=part["gateway_name"],
+                            remarks=remarks,
+                            collected_by=request.user,
+                            **part["references"],
+                        )
+
+                        state["outstanding"] -= allocated_amount
+                        state["allocated"] += allocated_amount
+                        remaining -= allocated_amount
+
+                        created_payments.append({
+                            "payment_id": str(payment.id),
+                            "student_fee_id": str(state["fee"].id),
+                            "due_date": (
+                                state["fee"].due_date.isoformat()
+                                if state["fee"].due_date else None
+                            ),
+                            "payment_mode": part["payment_mode"],
+                            "amount": str(allocated_amount),
+                        })
+
+                    if remaining != ZERO:
+                        # Rolls back every row created above.
+                        raise ValueError("Unable to allocate the entire payment.")
+
+                # ------------------------------------------
+                # Update each fee once
+                # ------------------------------------------
+                fee_status_by_id = {}
+
+                for state in fee_state:
+                    if state["allocated"] <= ZERO:
                         continue
 
-                    allocated_amount = min(remaining_payment, outstanding)
+                    fee = state["fee"]
+                    fee.paid_amount = state["paid"] + state["allocated"]
 
-                    payment = StudentFeePayment.objects.create(
-                        school=school,
-                        student_fee=fee,
-                        receipt_number=receipt_number,
-                        amount=allocated_amount,
-                        payment_mode=payment_mode,
-                        payment_date=parsed_payment_date,
-                        gateway_name=gateway_name,
-                        remarks=remarks,
-                        collected_by=request.user,
-                        **references,
-                    )
-
-                    fee.paid_amount = paid + allocated_amount
-
-                    if payable - fee.paid_amount <= ZERO:
+                    if state["payable"] - fee.paid_amount <= ZERO:
                         fee.status = StudentFee.Status.PAID
                     elif fee.due_date and fee.due_date < today:
                         fee.status = StudentFee.Status.OVERDUE
                     else:
                         fee.status = StudentFee.Status.PARTIAL
 
-                    fee.save(
-                        update_fields=["paid_amount", "status", "updated_at"]
-                    )
+                    fee.save(update_fields=["paid_amount", "status", "updated_at"])
+                    fee_status_by_id[str(fee.id)] = fee.status
 
-                    created_payments.append({
-                        "payment_id": str(payment.id),
-                        "student_fee_id": str(fee.id),
-                        "due_date": (
-                            fee.due_date.isoformat() if fee.due_date else None
-                        ),
-                        "amount": str(allocated_amount),
-                        "fee_status": fee.status,
-                    })
-
-                    remaining_payment -= allocated_amount
-
-                if remaining_payment != ZERO:
-                    # Rolls back every row created above.
-                    raise ValueError("Unable to allocate the entire payment.")
+                for row in created_payments:
+                    row["fee_status"] = fee_status_by_id[row["student_fee_id"]]
 
                 # ------------------------------------------
                 # Recalculate StudentFeeSummary
                 # ------------------------------------------
                 fee_totals = (
                     StudentFee.objects
-                    .filter(
-                        school=school,
-                        student=student,
-                        fee_template__academic_year_id=student.academic_year_id,
-                    )
+                    .filter(year_filter, school=school, student=student)
                     .exclude(status=StudentFee.Status.WAIVED)
                     .aggregate(
                         total_fee=Sum("total_amount"),
@@ -6259,11 +6346,6 @@ class StudentFeePaymentCreateAPIView(APIView):
                 total_late_fee = fee_totals["total_late_fee"] or ZERO
                 total_paid = fee_totals["total_paid"] or ZERO
 
-                outstanding_amount = max(
-                    total_fee - total_concession + total_late_fee - total_paid,
-                    ZERO,
-                )
-
                 summary, _ = StudentFeeSummary.objects.update_or_create(
                     school=school,
                     student=student,
@@ -6273,12 +6355,21 @@ class StudentFeePaymentCreateAPIView(APIView):
                         "total_concession": total_concession,
                         "total_late_fee": total_late_fee,
                         "total_paid": total_paid,
-                        "outstanding_amount": outstanding_amount,
+                        "outstanding_amount": max(
+                            total_fee - total_concession + total_late_fee - total_paid,
+                            ZERO,
+                        ),
                     },
                 )
 
-        except IntegrityError:
-            # Same receipt number saved by another request at the same moment.
+        except IntegrityError as exc:
+            application_logger.warning(
+                "student_fee_payment_integrity_error",
+                school_id=str(school.id),
+                receipt_number=receipt_number,
+                error=str(exc),
+            )
+
             return CustomResponse.errorResponse(
                 description="Receipt number already exists."
             )
@@ -6306,15 +6397,31 @@ class StudentFeePaymentCreateAPIView(APIView):
                 description="Failed to record student fee payment."
             )
 
+        payment_parts = [
+            {
+                "payment_mode": part["payment_mode"],
+                "amount": str(part["amount"]),
+                "utr_number": part["references"]["utr_number"],
+                "transaction_id": part["references"]["transaction_id"],
+                "cheque_number": part["references"]["cheque_number"],
+                "cheque_date": (
+                    part["references"]["cheque_date"].isoformat()
+                    if part["references"]["cheque_date"] else None
+                ),
+                "bank_name": part["references"]["bank_name"],
+                "gateway_name": part["gateway_name"],
+            }
+            for part in parts
+        ]
+
         application_logger.info(
             "student_fee_payment_completed",
             school_id=str(school.id),
             student_id=str(student.id),
             receipt_number=receipt_number,
-            payment_mode=payment_mode,
-            utr_number=references["utr_number"],
             total_payment=str(payment_amount),
-            payment_count=len(created_payments),
+            modes=[part["payment_mode"] for part in parts],
+            row_count=len(created_payments),
             outstanding_amount=str(summary.outstanding_amount),
             collected_by=str(request.user.id),
         )
@@ -6325,17 +6432,12 @@ class StudentFeePaymentCreateAPIView(APIView):
                 "student_id": str(student.id),
                 "student_name": student.name,
                 "receipt_number": receipt_number,
-                "payment_amount": str(payment_amount),
-                "payment_mode": payment_mode,
                 "payment_date": parsed_payment_date.isoformat(),
-                "utr_number": references["utr_number"],
-                "transaction_id": references["transaction_id"],
-                "cheque_number": references["cheque_number"],
-                "cheque_date": (
-                    references["cheque_date"].isoformat()
-                    if references["cheque_date"] else None
-                ),
-                "bank_name": references["bank_name"],
+                "payment_amount": str(payment_amount),
+                "is_split": len(parts) > 1,
+                # What the printed receipt shows: one line per mode
+                "payment_parts": payment_parts,
+                # How the money was applied to fees
                 "payments": created_payments,
                 "fee_summary": {
                     "total_fee": str(summary.total_fee),
@@ -6346,49 +6448,83 @@ class StudentFeePaymentCreateAPIView(APIView):
                 },
             },
         )
+
         
+
+
+def _text_or_none(value):
+    if value in (None, ""):
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _receipt_parts(rows):
+    """Group rows by mode -> one entry per part (for responses)."""
+    parts = {}
+
+    for row in rows:
+        part = parts.setdefault(row.payment_mode, {
+            "payment_mode": row.payment_mode,
+            "amount": Decimal("0.00"),
+            "utr_number": row.utr_number,
+            "transaction_id": row.transaction_id,
+            "cheque_number": row.cheque_number,
+            "cheque_date": (
+                row.cheque_date.isoformat() if row.cheque_date else None
+            ),
+            "bank_name": row.bank_name,
+            "gateway_name": row.gateway_name,
+            "payment_ids": [],
+        })
+        part["amount"] += row.amount
+        part["payment_ids"].append(str(row.id))
+
+    return [
+        {**part, "amount": str(part["amount"])}
+        for part in parts.values()
+    ]
 
 
 class StudentFeePaymentUpdateAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_fee_payment.update"
 
-    LOOKUP_FIELDS = {"receipt_number", "payment_id"}
+    LOOKUP_FIELDS = {"receipt_number", "payment_id", "part_mode"}
 
-    EDITABLE_FIELDS = {
-        "new_receipt_number",
+    RECEIPT_FIELDS = {"new_receipt_number", "payment_date", "remarks"}
+
+    PART_FIELDS = {
         "payment_mode",
-        "payment_date",
         "utr_number",
         "transaction_id",
         "cheque_number",
         "cheque_date",
         "bank_name",
         "gateway_name",
-        "remarks",
     }
 
     def put(self, request):
         school = request.school
+        data = request.data
 
         if school is None:
             return CustomResponse.errorResponse(
                 description="School not found."
             )
 
-        # Find the payment by receipt_number OR payment_id.
-        # payment_id is for rows that have no receipt number (or when
-        # the frontend only has the row id from the payments list).
-        receipt_number = str(request.data.get("receipt_number") or "").strip()
-        payment_id_input = request.data.get("payment_id")
+        receipt_number = str(data.get("receipt_number") or "").strip()
+        payment_id_input = data.get("payment_id")
         payment_uuid = parse_uuid(payment_id_input)
+        part_mode = _text_or_none(data.get("part_mode"))
 
         application_logger.info(
             "student_fee_payment_update_requested",
             school_id=str(school.id),
             receipt_number=receipt_number,
             payment_id=str(payment_id_input) if payment_id_input else None,
-            fields=sorted(set(request.data.keys()) - self.LOOKUP_FIELDS),
+            part_mode=part_mode,
+            fields=sorted(set(data.keys()) - self.LOOKUP_FIELDS),
             requested_by=str(request.user.id),
         )
 
@@ -6402,36 +6538,41 @@ class StudentFeePaymentUpdateAPIView(APIView):
                 description="Receipt number or payment ID is required."
             )
 
+        if part_mode and part_mode not in StudentFeePayment.PaymentMode.values:
+            return CustomResponse.errorResponse(
+                description="Invalid part_mode."
+            )
+
         # --------------------------------------------------
         # Allowed fields only
         # --------------------------------------------------
-        update_keys = set(request.data.keys()) - self.LOOKUP_FIELDS
+        update_keys = set(data.keys()) - self.LOOKUP_FIELDS
+        editable = self.RECEIPT_FIELDS | self.PART_FIELDS
 
         if not update_keys:
             return CustomResponse.errorResponse(
                 description="Provide at least one field to update."
             )
 
-        invalid_fields = update_keys - self.EDITABLE_FIELDS
+        invalid_fields = update_keys - editable
 
         if invalid_fields:
             return CustomResponse.errorResponse(
                 description=(
                     f"Fields cannot be updated: "
                     f"{', '.join(sorted(invalid_fields))}. "
-                    f"Allowed: {', '.join(sorted(self.EDITABLE_FIELDS))}."
+                    f"Allowed: {', '.join(sorted(editable))}."
                 )
             )
 
-        changes = {}
+        receipt_changes = {}
+        part_changes = {}
 
         # --------------------------------------------------
-        # Validate each field that was sent
+        # Receipt fields
         # --------------------------------------------------
         if "new_receipt_number" in update_keys:
-            new_receipt_number = str(
-                request.data.get("new_receipt_number") or ""
-            ).strip()
+            new_receipt_number = _text_or_none(data.get("new_receipt_number"))
 
             if not new_receipt_number:
                 return CustomResponse.errorResponse(
@@ -6443,25 +6584,11 @@ class StudentFeePaymentUpdateAPIView(APIView):
                     description="Receipt number can be at most 50 characters."
                 )
 
-            # Same-as-current is dropped later, once the row is loaded.
-            changes["receipt_number"] = new_receipt_number
-
-        if "payment_mode" in update_keys:
-            payment_mode = request.data.get("payment_mode")
-
-            if payment_mode not in StudentFeePayment.PaymentMode.values:
-                return CustomResponse.errorResponse(
-                    description=(
-                        "Invalid payment mode. Use "
-                        f"{', '.join(StudentFeePayment.PaymentMode.values)}."
-                    )
-                )
-
-            changes["payment_mode"] = payment_mode
+            receipt_changes["receipt_number"] = new_receipt_number
 
         if "payment_date" in update_keys:
             parsed_payment_date = parse_datetime(
-                str(request.data.get("payment_date") or "")
+                str(data.get("payment_date") or "")
             )
 
             if (
@@ -6469,9 +6596,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
                 or timezone.is_naive(parsed_payment_date)
             ):
                 return CustomResponse.errorResponse(
-                    description=(
-                        "Payment date must be valid and include a timezone."
-                    )
+                    description="Payment date must be valid and include a timezone."
                 )
 
             if parsed_payment_date > timezone.now():
@@ -6479,37 +6604,43 @@ class StudentFeePaymentUpdateAPIView(APIView):
                     description="Payment date cannot be in the future."
                 )
 
-            changes["payment_date"] = parsed_payment_date
+            receipt_changes["payment_date"] = parsed_payment_date
 
-        # Optional text fields: empty string / null clears the value.
-        # (utr / transaction / cheque fields are validated later against
-        #  the final payment mode.)
-        for field, max_length in (
-            ("gateway_name", 50),
-            ("remarks", None),
-        ):
-            if field not in update_keys:
-                continue
-
-            value = request.data.get(field)
-            value = str(value).strip() if value not in (None, "") else None
-
-            if value and max_length and len(value) > max_length:
-                return CustomResponse.errorResponse(
-                    description=f"{field} can be at most {max_length} characters."
-                )
-
-            changes[field] = value
-
-        reference_keys = update_keys & set(REFERENCE_FIELDS)
-
-        if not changes and not reference_keys:
-            return CustomResponse.errorResponse(
-                description="Nothing to update."
-            )
+        if "remarks" in update_keys:
+            receipt_changes["remarks"] = _text_or_none(data.get("remarks"))
 
         # --------------------------------------------------
-        # Update all rows of this payment together
+        # Part fields (references are checked later, against
+        # the part's final mode)
+        # --------------------------------------------------
+        if "payment_mode" in update_keys:
+            new_mode = data.get("payment_mode")
+
+            if new_mode not in StudentFeePayment.PaymentMode.values:
+                return CustomResponse.errorResponse(
+                    description=(
+                        "Invalid payment mode. Use "
+                        f"{', '.join(StudentFeePayment.PaymentMode.values)}."
+                    )
+                )
+
+            part_changes["payment_mode"] = new_mode
+
+        if "gateway_name" in update_keys:
+            gateway_name = _text_or_none(data.get("gateway_name"))
+
+            if gateway_name and len(gateway_name) > 50:
+                return CustomResponse.errorResponse(
+                    description="gateway_name can be at most 50 characters."
+                )
+
+            part_changes["gateway_name"] = gateway_name
+
+        reference_keys = update_keys & set(REFERENCE_FIELDS)
+        part_edit = bool(update_keys & self.PART_FIELDS)
+
+        # --------------------------------------------------
+        # Load and update
         # --------------------------------------------------
         try:
             with transaction.atomic():
@@ -6520,6 +6651,8 @@ class StudentFeePaymentUpdateAPIView(APIView):
                     .select_related("student_fee__student")
                     .order_by("created_at", "id")
                 )
+
+                anchor = None
 
                 if payment_uuid is not None:
                     anchor = base_queryset.filter(
@@ -6534,10 +6667,8 @@ class StudentFeePaymentUpdateAPIView(APIView):
 
                     current_receipt = (anchor.receipt_number or "").strip()
 
-                    # A row WITH a receipt is part of a collection:
-                    # edit all its rows together. A row WITHOUT a
-                    # receipt can only be edited on its own.
-                    payments = (
+                    # A row without a receipt number stands alone.
+                    receipt_rows = (
                         list(base_queryset.filter(
                             school=school,
                             receipt_number=anchor.receipt_number,
@@ -6547,104 +6678,203 @@ class StudentFeePaymentUpdateAPIView(APIView):
                     )
                 else:
                     current_receipt = receipt_number
-                    payments = list(base_queryset.filter(
+                    receipt_rows = list(base_queryset.filter(
                         school=school,
                         receipt_number=receipt_number,
                     ))
 
-                if not payments:
+                if not receipt_rows:
                     return CustomResponse.errorResponse(
                         description="Payment not found."
                     )
 
-                if changes.get("receipt_number") == current_receipt:
-                    changes.pop("receipt_number")
-
-                if any(payment.is_cancelled for payment in payments):
+                if any(row.is_cancelled for row in receipt_rows):
                     return CustomResponse.errorResponse(
                         description="Cancelled payments cannot be edited."
                     )
 
+                receipt_modes = sorted({row.payment_mode for row in receipt_rows})
+
+                if receipt_changes.get("receipt_number") == current_receipt:
+                    receipt_changes.pop("receipt_number")
+
                 # ------------------------------------------
-                # Reference fields: validate the FINAL state
+                # Pick the part
                 # ------------------------------------------
-                first = payments[0]
-                final_mode = changes.get("payment_mode", first.payment_mode)
+                part_rows = []
+                selected_mode = None
 
-                if "payment_mode" in changes or reference_keys:
-                    merged = {
-                        field: (
-                            request.data.get(field)
-                            if field in reference_keys
-                            else getattr(first, field)
-                        )
-                        for field in REFERENCE_FIELDS
-                    }
+                if part_edit:
+                    if anchor is not None:
+                        selected_mode = anchor.payment_mode
 
-                    references, reference_error = validate_payment_references(
-                        final_mode,
-                        merged,
-                    )
-
-                    if reference_error:
-                        return CustomResponse.errorResponse(
-                            description=reference_error
-                        )
-
-                    for field, value in references.items():
-                        if getattr(first, field) != value:
-                            changes[field] = value
-
-                    if (
-                        "utr_number" in changes
-                        and utr_used_by_other_payment(
-                            school,
-                            changes["utr_number"],
-                            exclude_payment_ids=[p.id for p in payments],
-                        )
-                    ):
+                        if part_mode and part_mode != selected_mode:
+                            return CustomResponse.errorResponse(
+                                description=(
+                                    "part_mode does not match the payment_id. "
+                                    "Send one of them."
+                                )
+                            )
+                    elif part_mode:
+                        if part_mode not in receipt_modes:
+                            return CustomResponse.errorResponse(
+                                description=(
+                                    f"This receipt has no {part_mode} part. "
+                                    f"Parts: {', '.join(receipt_modes)}."
+                                )
+                            )
+                        selected_mode = part_mode
+                    elif len(receipt_modes) == 1:
+                        selected_mode = receipt_modes[0]
+                    else:
                         return CustomResponse.errorResponse(
                             description=(
-                                "This UTR number is already recorded "
-                                "for another payment."
+                                f"This receipt is split into "
+                                f"{' + '.join(receipt_modes)}. Send part_mode "
+                                "to choose which part to edit."
                             )
                         )
 
-                if not changes:
+                    part_rows = [
+                        row for row in receipt_rows
+                        if row.payment_mode == selected_mode
+                    ]
+
+                    # Changing CASH -> UPI when the receipt already has a
+                    # UPI part would merge two parts.
+                    new_mode = part_changes.get("payment_mode")
+
+                    if new_mode == selected_mode:
+                        part_changes.pop("payment_mode")
+                    elif new_mode and new_mode in receipt_modes:
+                        return CustomResponse.errorResponse(
+                            description=(
+                                f"This receipt already has a {new_mode} part. "
+                                "Edit that part instead."
+                            )
+                        )
+
+                    # References: validate the part's FINAL state
+                    first_part_row = part_rows[0]
+                    final_mode = part_changes.get(
+                        "payment_mode",
+                        first_part_row.payment_mode,
+                    )
+
+                    if "payment_mode" in part_changes or reference_keys:
+                        merged = {
+                            field: (
+                                data.get(field)
+                                if field in reference_keys
+                                else getattr(first_part_row, field)
+                            )
+                            for field in REFERENCE_FIELDS
+                        }
+
+                        references, reference_error = validate_payment_references(
+                            final_mode,
+                            merged,
+                        )
+
+                        if reference_error:
+                            return CustomResponse.errorResponse(
+                                description=reference_error
+                            )
+
+                        for field, value in references.items():
+                            if getattr(first_part_row, field) != value:
+                                part_changes[field] = value
+
+                        if (
+                            part_changes.get("utr_number")
+                            and utr_used_by_other_payment(
+                                school,
+                                part_changes["utr_number"],
+                                exclude_payment_ids=[row.id for row in part_rows],
+                            )
+                        ):
+                            return CustomResponse.errorResponse(
+                                description=(
+                                    "This UTR number is already recorded "
+                                    "for another payment."
+                                )
+                            )
+
+                    if (
+                        "gateway_name" in part_changes
+                        and part_changes["gateway_name"] == first_part_row.gateway_name
+                    ):
+                        part_changes.pop("gateway_name")
+
+                # Drop receipt changes that equal current values
+                first_row = receipt_rows[0]
+                for field in ("payment_date", "remarks"):
+                    if (
+                        field in receipt_changes
+                        and receipt_changes[field] == getattr(first_row, field)
+                    ):
+                        receipt_changes.pop(field)
+
+                if not receipt_changes and not part_changes:
                     return CustomResponse.errorResponse(
                         description="Nothing to update. Values are the same."
                     )
 
-                old_values = {
-                    field: (
-                        str(getattr(first, field))
-                        if getattr(first, field) is not None
-                        else None
-                    )
-                    for field in changes
-                }
-
                 if (
-                    "receipt_number" in changes
+                    "receipt_number" in receipt_changes
                     and StudentFeePayment.objects.filter(
                         school=school,
-                        receipt_number=changes["receipt_number"],
+                        receipt_number=receipt_changes["receipt_number"],
                     ).exists()
                 ):
                     return CustomResponse.errorResponse(
                         description="New receipt number already exists."
                     )
 
-                for payment in payments:
-                    for field, value in changes.items():
-                        setattr(payment, field, value)
+                def snapshot(row, fields):
+                    return {
+                        field: (
+                            str(getattr(row, field))
+                            if getattr(row, field) is not None else None
+                        )
+                        for field in fields
+                    }
 
-                    payment.save(
-                        update_fields=[*changes.keys(), "updated_at"]
-                    )
+                old_values = {
+                    "receipt": snapshot(first_row, receipt_changes),
+                    "part": (
+                        snapshot(part_rows[0], part_changes) if part_rows else {}
+                    ),
+                }
 
-        except IntegrityError:
-            # Another request took the same receipt number at the same time.
+                # ------------------------------------------
+                # Save
+                # ------------------------------------------
+                part_row_ids = {row.id for row in part_rows}
+
+                for row in receipt_rows:
+                    changed = []
+
+                    for field, value in receipt_changes.items():
+                        setattr(row, field, value)
+                        changed.append(field)
+
+                    if row.id in part_row_ids:
+                        for field, value in part_changes.items():
+                            setattr(row, field, value)
+                            changed.append(field)
+
+                    if changed:
+                        row.save(update_fields=[*changed, "updated_at"])
+
+        except IntegrityError as exc:
+            application_logger.warning(
+                "student_fee_payment_update_integrity_error",
+                school_id=str(school.id),
+                receipt_number=receipt_number,
+                error=str(exc),
+            )
+
             return CustomResponse.errorResponse(
                 description="New receipt number already exists."
             )
@@ -6662,18 +6892,25 @@ class StudentFeePaymentUpdateAPIView(APIView):
                 description="Failed to update student fee payment."
             )
 
-        student = first.student_fee.student
+        student = first_row.student_fee.student
+
+        def stringify(values):
+            return {
+                field: (str(value) if value is not None else None)
+                for field, value in values.items()
+            }
 
         # Money record edited: keep before/after in the audit log.
         audit_logger.info(
             "student_fee_payment_edited",
             school_id=str(school.id),
-            receipt_number=first.receipt_number,
+            receipt_number=first_row.receipt_number,
+            part_mode=selected_mode,
             student_id=str(student.id),
             old_values=old_values,
             new_values={
-                field: (str(value) if value is not None else None)
-                for field, value in changes.items()
+                "receipt": stringify(receipt_changes),
+                "part": stringify(part_changes),
             },
             edited_by=str(request.user.id),
         )
@@ -6682,10 +6919,10 @@ class StudentFeePaymentUpdateAPIView(APIView):
             "student_fee_payment_updated",
             school_id=str(school.id),
             old_receipt_number=current_receipt or None,
-            receipt_number=first.receipt_number,
+            receipt_number=first_row.receipt_number,
+            part_mode=selected_mode,
             student_id=str(student.id),
-            updated_fields=sorted(changes.keys()),
-            rows_updated=len(payments),
+            updated_fields=sorted([*receipt_changes, *part_changes]),
             updated_by=str(request.user.id),
         )
 
@@ -6694,33 +6931,21 @@ class StudentFeePaymentUpdateAPIView(APIView):
             data={
                 "student_id": str(student.id),
                 "student_name": student.name,
-                "receipt_number": first.receipt_number,
-                "payment_mode": first.payment_mode,
-                "payment_date": first.payment_date.isoformat(),
-                "utr_number": first.utr_number,
-                "transaction_id": first.transaction_id,
-                "cheque_number": first.cheque_number,
-                "cheque_date": (
-                    first.cheque_date.isoformat() if first.cheque_date else None
-                ),
-                "bank_name": first.bank_name,
-                "gateway_name": first.gateway_name,
-                "remarks": first.remarks,
+                "receipt_number": first_row.receipt_number,
+                "payment_date": first_row.payment_date.isoformat(),
+                "remarks": first_row.remarks,
                 "total_amount": str(
-                    sum((payment.amount for payment in payments), Decimal("0.00"))
+                    sum((row.amount for row in receipt_rows), Decimal("0.00"))
                 ),
-                "updated_fields": sorted(changes.keys()),
-                "payments": [
-                    {
-                        "payment_id": str(payment.id),
-                        "student_fee_id": str(payment.student_fee_id),
-                        "amount": str(payment.amount),
-                    }
-                    for payment in payments
-                ],
+                "is_split": len({row.payment_mode for row in receipt_rows}) > 1,
+                "edited_part": (
+                    part_changes.get("payment_mode", selected_mode)
+                    if part_edit else None
+                ),
+                "updated_fields": sorted([*receipt_changes, *part_changes]),
+                "payment_parts": _receipt_parts(receipt_rows),
             },
         )
-
 
 class StudentFeePaymentListAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
@@ -6728,215 +6953,248 @@ class StudentFeePaymentListAPIView(APIView):
 
     def get(self, request):
         school = request.school
+        params = request.query_params
 
-        grade_id = request.query_params.get("grade_id")
-        student_id = request.query_params.get("student_id")
-        receipt_number = request.query_params.get("receipt_number")
-        payment_mode = request.query_params.get("payment_mode")
-        start_date = request.query_params.get("start_date")
-        end_date = request.query_params.get("end_date")
+        grade_id = params.get("grade_id")
+        student_id = params.get("student_id")
+        receipt_number = params.get("receipt_number")
+        payment_mode = params.get("payment_mode")
+        start_date = params.get("start_date")
+        end_date = params.get("end_date")
+        group_by = params.get("group_by")
+
+        if school is None:
+            return CustomResponse.errorResponse(
+                description="School not found."
+            )
 
         application_logger.info(
             "student_fee_payment_list_requested",
-            extra={
-                "school_id": str(school.id) if school else None,
-                "grade_id": grade_id,
-                "student_id": student_id,
-                "receipt_number": receipt_number,
-                "payment_mode": payment_mode,
-                "requested_by": str(request.user.id),
-            },
+            school_id=str(school.id),
+            grade_id=grade_id,
+            student_id=student_id,
+            receipt_number=receipt_number,
+            payment_mode=payment_mode,
+            group_by=group_by,
+            requested_by=str(request.user.id),
         )
 
+        # --------------------------------------------------
+        # Validate filters
+        # --------------------------------------------------
+        parsed_start_date = parse_date(start_date) if start_date else None
+        parsed_end_date = parse_date(end_date) if end_date else None
+
+        if start_date and parsed_start_date is None:
+            return CustomResponse.errorResponse(
+                description="Invalid start_date. Use YYYY-MM-DD."
+            )
+
+        if end_date and parsed_end_date is None:
+            return CustomResponse.errorResponse(
+                description="Invalid end_date. Use YYYY-MM-DD."
+            )
+
+        if parsed_start_date and parsed_end_date and parsed_start_date > parsed_end_date:
+            return CustomResponse.errorResponse(
+                description="start_date cannot be later than end_date."
+            )
+
+        if payment_mode and payment_mode not in StudentFeePayment.PaymentMode.values:
+            return CustomResponse.errorResponse(
+                description="Invalid payment mode."
+            )
+
+        if group_by not in (None, "", "receipt"):
+            return CustomResponse.errorResponse(
+                description="Invalid group_by. Use receipt."
+            )
+
+        grade_uuid = parse_uuid(grade_id) if grade_id else None
+        student_uuid = parse_uuid(student_id) if student_id else None
+
+        if grade_id and grade_uuid is None:
+            return CustomResponse.errorResponse(description="Invalid grade_id.")
+
+        if student_id and student_uuid is None:
+            return CustomResponse.errorResponse(description="Invalid student_id.")
+
         try:
-            if school is None:
-                return CustomResponse.errorResponse(
-                    description="School not found."
-                )
-
-
-
-            # --------------------------------------------------
-            # Validate filters
-            # --------------------------------------------------
-
-            if start_date:
-                parsed_start_date = parse_date(start_date)
-
-                if parsed_start_date is None:
-                    return CustomResponse.errorResponse(
-                        description="Invalid start_date. Use YYYY-MM-DD."
-                    )
-
-            if end_date:
-                parsed_end_date = parse_date(end_date)
-
-                if parsed_end_date is None:
-                    return CustomResponse.errorResponse(
-                        description="Invalid end_date. Use YYYY-MM-DD."
-                    )
-
-            if start_date and end_date and parsed_start_date > parsed_end_date:
-                return CustomResponse.errorResponse(
-                    description="start_date cannot be later than end_date."
-                )
-
-            valid_modes = [
-                choice[0]
-                for choice in StudentFeePayment.PaymentMode.choices
-            ]
-
-            if payment_mode and payment_mode not in valid_modes:
-                return CustomResponse.errorResponse(
-                    description="Invalid payment mode."
-                )
-
-            # --------------------------------------------------
-            # Base queryset
-            # --------------------------------------------------
-
             queryset = (
                 StudentFeePayment.objects
-                .filter(school=school)
+                .filter(school=school, is_cancelled=False)
                 .select_related(
                     "student_fee",
                     "student_fee__student",
+                    "student_fee__student__grade",
                     "student_fee__fee_type",
                     "collected_by",
                 )
                 .order_by("-payment_date", "-created_at")
             )
 
-            # --------------------------------------------------
-            # Apply filters
-            # --------------------------------------------------
+            if grade_uuid:
+                queryset = queryset.filter(student_fee__student__grade_id=grade_uuid)
 
-            if grade_id:
-                queryset = queryset.filter(
-                    student_fee__student__grade_id=grade_id,
-                )
-
-            if student_id:
-                queryset = queryset.filter(
-                    student_fee__student_id=student_id,
-                )
+            if student_uuid:
+                queryset = queryset.filter(student_fee__student_id=student_uuid)
 
             if receipt_number:
-                queryset = queryset.filter(
-                    receipt_number__icontains=receipt_number,
-                )
+                queryset = queryset.filter(receipt_number__icontains=receipt_number)
 
             if payment_mode:
-                queryset = queryset.filter(
-                    payment_mode=payment_mode,
-                )
+                if group_by == "receipt":
+                    # Keep whole receipts that CONTAIN this mode, so a split
+                    # receipt still shows all its parts.
+                    receipts_with_mode = (
+                        StudentFeePayment.objects
+                        .filter(school=school, payment_mode=payment_mode, is_cancelled=False)
+                        .values("receipt_number")
+                    )
+                    queryset = queryset.filter(receipt_number__in=receipts_with_mode)
+                else:
+                    queryset = queryset.filter(payment_mode=payment_mode)
 
-            if start_date:
-                queryset = queryset.filter(
-                    payment_date__date__gte=parsed_start_date,
-                )
+            if parsed_start_date:
+                queryset = queryset.filter(payment_date__date__gte=parsed_start_date)
 
-            if end_date:
-                queryset = queryset.filter(
-                    payment_date__date__lte=parsed_end_date,
-                )
+            if parsed_end_date:
+                queryset = queryset.filter(payment_date__date__lte=parsed_end_date)
 
-            # --------------------------------------------------
-            # Exclude cancelled payments
-            # --------------------------------------------------
+            total_amount = queryset.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+            rows = list(queryset)
 
-            queryset = queryset.filter(is_cancelled=False)
-
-            # --------------------------------------------------
-            # Calculate totals
-            # --------------------------------------------------
-
-            aggregates = queryset.aggregate(
-                total_amount=Sum("amount"),
-            )
-
-            total_amount = (
-                aggregates["total_amount"] or Decimal("0.00")
-            )
-
-            total_count = queryset.count()
-
-            # --------------------------------------------------
-            # Build response
-            # --------------------------------------------------
-
-            payments = []
-
-            for payment in queryset:
-                fee = payment.student_fee
-                student = fee.student
-
-                payments.append({
-                    "payment_id": str(payment.id),
-                    "receipt_number": payment.receipt_number,
-                    "student": {
-                        "id": str(student.id),
-                        "name": student.name,
-                        "admission_number": student.admission_number,
-                    },
-                    "grade": {
-                        "id": str(student.grade_id),
-                        "name": student.grade.name,
-                    } if student.grade else None,
-                    "student_fee": {
-                        "id": str(fee.id),
-                        "fee_type": fee.fee_type.name,
-                        "total_amount": str(fee.total_amount),
-                        "concession_amount": str(
-                            fee.concession_amount
-                        ),
-                        "late_fee": str(fee.late_fee),
-                        "paid_amount": str(fee.paid_amount),
-                        "status": fee.status,
-                    },
-                    "amount": str(payment.amount),
-                    "payment_mode": payment.payment_mode,
-                    "payment_date": payment.payment_date,
-                    "transaction_id": payment.transaction_id,
-                    "gateway_name": payment.gateway_name,
-                    "remarks": payment.remarks,
-                    "collected_by": (
-                        str(payment.collected_by_id)
-                        if payment.collected_by_id
-                        else None
-                    ),
-                })
-
-            application_logger.info(
-                "student_fee_payment_list_fetched",
-                extra={
-                    "school_id": str(school.id),
-                    "returned_count": total_count,
+            if group_by == "receipt":
+                data = self.build_receipts(rows, total_amount)
+            else:
+                data = {
+                    "total_count": len(rows),
                     "total_amount": str(total_amount),
-                    "requested_by": str(request.user.id),
-                },
-            )
-
-            return CustomResponse.successResponse(
-                description="Student fee payments fetched successfully.",
-                data={
-                    "total_count": total_count,
-                    "total_amount": str(total_amount),
-                    "payments": payments,
-                },
-            )
+                    "payments": [self.row_data(row) for row in rows],
+                }
 
         except Exception:
             application_logger.exception(
                 "student_fee_payment_list_failed",
-                extra={
-                    "school_id": str(school.id) if school else None,
-                    "grade_id": grade_id,
-                    "student_id": student_id,
-                    "requested_by": str(request.user.id),
-                },
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
             )
 
             return CustomResponse.errorResponse(
                 description="Failed to fetch student fee payments."
             )
+
+        application_logger.info(
+            "student_fee_payment_list_fetched",
+            school_id=str(school.id),
+            row_count=len(rows),
+            total_amount=str(total_amount),
+            group_by=group_by,
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            description="Student fee payments fetched successfully.",
+            data=data,
+        )
+
+    # --------------------------------------------------
+    # Response builders
+    # --------------------------------------------------
+    @staticmethod
+    def student_data(student):
+        return {
+            "id": str(student.id),
+            "name": student.name,
+            "admission_number": student.admission_number,
+            "grade": (
+                {"id": str(student.grade_id), "name": student.grade.name}
+                if student.grade_id else None
+            ),
+        }
+
+    @classmethod
+    def row_data(cls, payment):
+        fee = payment.student_fee
+        student = fee.student
+
+        return {
+            "payment_id": str(payment.id),
+            "receipt_number": payment.receipt_number,
+            "student": cls.student_data(student),
+            "grade": cls.student_data(student)["grade"],   # kept for old frontend
+            "student_fee": {
+                "id": str(fee.id),
+                "fee_type": fee.fee_type.name,
+                "total_amount": str(fee.total_amount),
+                "concession_amount": str(fee.concession_amount),
+                "late_fee": str(fee.late_fee),
+                "paid_amount": str(fee.paid_amount),
+                "status": fee.status,
+            },
+            "amount": str(payment.amount),
+            "payment_mode": payment.payment_mode,
+            "payment_date": payment.payment_date,
+            "utr_number": payment.utr_number,
+            "transaction_id": payment.transaction_id,
+            "cheque_number": payment.cheque_number,
+            "cheque_date": payment.cheque_date,
+            "bank_name": payment.bank_name,
+            "gateway_name": payment.gateway_name,
+            "remarks": payment.remarks,
+            "collected_by": (
+                str(payment.collected_by_id) if payment.collected_by_id else None
+            ),
+        }
+
+    @classmethod
+    def build_receipts(cls, rows, total_amount):
+        receipts = {}
+
+        for row in rows:
+            # Rows without a receipt number stay on their own.
+            key = row.receipt_number or f"__row__{row.id}"
+            receipts.setdefault(key, []).append(row)
+
+        results = []
+
+        for receipt_rows in receipts.values():
+            first = receipt_rows[0]
+            student = first.student_fee.student
+
+            fees = {}
+            for row in receipt_rows:
+                fee = row.student_fee
+                entry = fees.setdefault(fee.id, {
+                    "student_fee_id": str(fee.id),
+                    "fee_type": fee.fee_type.name,
+                    "due_date": fee.due_date.isoformat() if fee.due_date else None,
+                    "status": fee.status,
+                    "amount": Decimal("0.00"),
+                })
+                entry["amount"] += row.amount
+
+            results.append({
+                "receipt_number": first.receipt_number or None,
+                "payment_date": first.payment_date,
+                "student": cls.student_data(student),
+                "total_amount": str(
+                    sum((row.amount for row in receipt_rows), Decimal("0.00"))
+                ),
+                "is_split": len({row.payment_mode for row in receipt_rows}) > 1,
+                "payment_parts": _receipt_parts(receipt_rows),
+                "fees": [
+                    {**entry, "amount": str(entry["amount"])}
+                    for entry in fees.values()
+                ],
+                "remarks": first.remarks,
+                "collected_by": (
+                    str(first.collected_by_id) if first.collected_by_id else None
+                ),
+            })
+
+        return {
+            "total_count": len(results),
+            "total_amount": str(total_amount),
+            "receipts": results,
+        }
