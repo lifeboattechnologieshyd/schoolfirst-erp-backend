@@ -2,7 +2,7 @@ from django.db.models import Sum, Q
 
 from apps.calendar.models import CalendarEvent, CalendarEventTarget
 from apps.fee.models import FeeInstallmentItem, StudentFee, StudentFeeAssignment, FeeTemplateItem, FeeConcession, \
-    StudentFeeSummary
+    StudentFeeSummary, StudentFeePayment
 from apps.payment.models import PaymentTransactionItem, PaymentTransaction
 from shared.utils.calendar import create_calendar_event
 
@@ -731,6 +731,34 @@ class PhonePePaymentProcessingMixin:
                 ),
                 status=fee.status,
             )
+            collection_number = payment_transaction.transaction_number
+
+            if not StudentFeePayment.all_objects.filter(
+                    school=payment_transaction.school,
+                    collection_number=collection_number,
+            ).exists():
+
+                for item in items:
+                    StudentFeePayment.objects.create(
+                        school=payment_transaction.school,
+                        student_fee=locked_fees[item.student_fee_id],
+                        collection_number=collection_number,
+                        receipt_number=None,
+                        amount=Decimal(str(item.amount)),
+                        payment_mode=StudentFeePayment.PaymentMode.ONLINE,
+                        payment_date=payment_transaction.paid_at or timezone.now(),
+                        transaction_id=payment_transaction.gateway_transaction_id,
+                        gateway_name=payment_transaction.gateway.gateway,  # e.g. "PHONEPE"
+                        remarks="Paid online through the parent app.",
+                        collected_by=None,  # paid by the parent, not collected by staff
+                    )
+
+                payment_logger.info(
+                    "online_fee_collection_recorded",
+                    transaction_id=str(payment_transaction.id),
+                    collection_number=collection_number,
+                    row_count=len(items),
+                )
 
         # =========================================================
         # UPDATE STUDENT FEE SUMMARY

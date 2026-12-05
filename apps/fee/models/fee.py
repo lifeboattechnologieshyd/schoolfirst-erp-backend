@@ -456,6 +456,14 @@ class StudentFeePayment(AuditModel):
 
     receipt_number = models.CharField(
         max_length=50,
+        null=True,
+        blank=True,
+    )
+    collection_number = models.CharField(
+        max_length=30,
+        null=True,
+        blank=True,
+        db_index=True,
     )
 
     utr_number = models.CharField(
@@ -530,6 +538,8 @@ class StudentFeePayment(AuditModel):
         db_table = "student_fee_payments"
 
         constraints = [
+            # Unchanged in phase 1 (PostgreSQL treats NULL receipt numbers
+            # as distinct, so rows without a receipt never clash).
             models.UniqueConstraint(
                 fields=["school", "receipt_number", "student_fee", "payment_mode"],
                 name="unique_school_receipt_fee_mode",
@@ -537,7 +547,8 @@ class StudentFeePayment(AuditModel):
         ]
 
         indexes = [
-            models.Index(fields=["school", "receipt_number"]),  # receipt lookups (edit / list)
+            models.Index(fields=["school", "collection_number"]),    # new
+            models.Index(fields=["school", "receipt_number"]),
             models.Index(fields=["school", "utr_number"]),
             models.Index(fields=["student_fee"]),
             models.Index(fields=["payment_date"]),

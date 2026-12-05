@@ -17,7 +17,7 @@ from apps.fee.models import FeeType, FeeTemplateItem, FeeTemplate, FeeCollection
 from apps.school.models.school import AcademicYear, Grade, Student
 from shared.helpers.family_zone import parse_uuid
 from shared.helpers.fee_payment import utr_used_by_other_payment, validate_payment_references, REFERENCE_FIELDS, \
-    clean_text
+    clean_text, receipt_number_in_use, new_collection_number
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
 from shared.utils.fee import generate_student_fees
@@ -5931,7 +5931,6 @@ class FeePlanInstallmentUpdateAPIView(APIView):
 
 
 
-
 SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
 ZERO = Decimal("0.00")
 MAX_PAYMENT_PARTS = 5
@@ -5986,7 +5985,8 @@ class StudentFeePaymentCreateAPIView(APIView):
     """
     POST collect/fee
 
-    One collection = one receipt_number, one or more payment parts
+    One collection = one collection_number (+ optional receipt_number),
+    one or more payment parts
     (each with its own mode). The total is allocated to the student's
     oldest outstanding fees first, part by part (in the order sent).
     One StudentFeePayment row is created per (fee, part).
@@ -6028,12 +6028,9 @@ class StudentFeePaymentCreateAPIView(APIView):
                 description="Valid student ID is required."
             )
 
-        # if not receipt_number:
-        #     return CustomResponse.errorResponse(
-        #         description="Receipt number is required."
-        #     )
-
-        if len(receipt_number) > 50:
+        # receipt_number is optional (paper receipt). collection_number
+        # is what identifies the collection.
+        if receipt_number and len(receipt_number) > 50:
             return CustomResponse.errorResponse(
                 description="Receipt number can be at most 50 characters."
             )
@@ -6200,13 +6197,12 @@ class StudentFeePaymentCreateAPIView(APIView):
                         description="No student fee records found."
                     )
 
-                if StudentFeePayment.objects.filter(
-                    school=school,
-                    receipt_number=receipt_number,
-                ).exists():
+                if receipt_number_in_use(school, receipt_number):
                     return CustomResponse.errorResponse(
                         description="Receipt number already exists."
                     )
+
+                collection_number = new_collection_number()
 
                 for utr in seen_utrs:
                     if utr_used_by_other_payment(school, utr):
@@ -6272,6 +6268,7 @@ class StudentFeePaymentCreateAPIView(APIView):
                         payment = StudentFeePayment.objects.create(
                             school=school,
                             student_fee=state["fee"],
+                            collection_number=collection_number,
                             receipt_number=receipt_number,
                             amount=allocated_amount,
                             payment_mode=part["payment_mode"],
@@ -6371,7 +6368,11 @@ class StudentFeePaymentCreateAPIView(APIView):
             )
 
             return CustomResponse.errorResponse(
-                description="Receipt number already exists."
+                description=(
+                    "This payment could not be saved because it conflicts "
+                    "with another payment. Please check the receipt number "
+                    "and try again."
+                )
             )
 
         except ValueError as exc:
@@ -6418,6 +6419,7 @@ class StudentFeePaymentCreateAPIView(APIView):
             "student_fee_payment_completed",
             school_id=str(school.id),
             student_id=str(student.id),
+            collection_number=collection_number,
             receipt_number=receipt_number,
             total_payment=str(payment_amount),
             modes=[part["payment_mode"] for part in parts],
@@ -6431,6 +6433,7 @@ class StudentFeePaymentCreateAPIView(APIView):
             data={
                 "student_id": str(student.id),
                 "student_name": student.name,
+                "collection_number": collection_number,
                 "receipt_number": receipt_number,
                 "payment_date": parsed_payment_date.isoformat(),
                 "payment_amount": str(payment_amount),
@@ -6460,7 +6463,7 @@ def _text_or_none(value):
 
 
 def _receipt_parts(rows):
-    """Group rows by mode -> one entry per part (for responses)."""
+    """Group a collection's rows by mode -> one entry per part."""
     parts = {}
 
     for row in rows:
@@ -6490,7 +6493,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_fee_payment.update"
 
-    LOOKUP_FIELDS = {"receipt_number", "payment_id", "part_mode"}
+    LOOKUP_FIELDS = {"collection_number", "receipt_number", "payment_id", "part_mode"}
 
     RECEIPT_FIELDS = {"new_receipt_number", "payment_date", "remarks"}
 
@@ -6513,6 +6516,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
                 description="School not found."
             )
 
+        collection_number = str(data.get("collection_number") or "").strip()
         receipt_number = str(data.get("receipt_number") or "").strip()
         payment_id_input = data.get("payment_id")
         payment_uuid = parse_uuid(payment_id_input)
@@ -6521,6 +6525,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
         application_logger.info(
             "student_fee_payment_update_requested",
             school_id=str(school.id),
+            collection_number=collection_number,
             receipt_number=receipt_number,
             payment_id=str(payment_id_input) if payment_id_input else None,
             part_mode=part_mode,
@@ -6533,9 +6538,11 @@ class StudentFeePaymentUpdateAPIView(APIView):
                 description="Invalid payment ID."
             )
 
-        if not receipt_number and payment_uuid is None:
+        if not (collection_number or receipt_number or payment_uuid):
             return CustomResponse.errorResponse(
-                description="Receipt number or payment ID is required."
+                description=(
+                    "collection_number, receipt_number or payment_id is required."
+                )
             )
 
         if part_mode and part_mode not in StudentFeePayment.PaymentMode.values:
@@ -6572,14 +6579,10 @@ class StudentFeePaymentUpdateAPIView(APIView):
         # Receipt fields
         # --------------------------------------------------
         if "new_receipt_number" in update_keys:
+            # "" / null removes the paper receipt number (it is optional).
             new_receipt_number = _text_or_none(data.get("new_receipt_number"))
 
-            if not new_receipt_number:
-                return CustomResponse.errorResponse(
-                    description="New receipt number cannot be empty."
-                )
-
-            if len(new_receipt_number) > 50:
+            if new_receipt_number and len(new_receipt_number) > 50:
                 return CustomResponse.errorResponse(
                     description="Receipt number can be at most 50 characters."
                 )
@@ -6665,28 +6668,50 @@ class StudentFeePaymentUpdateAPIView(APIView):
                             description="Payment not found."
                         )
 
-                    current_receipt = (anchor.receipt_number or "").strip()
+                    current_collection = anchor.collection_number
 
-                    # A row without a receipt number stands alone.
+                    # Before the backfill a row may have no collection
+                    # number yet: it is edited on its own.
                     receipt_rows = (
                         list(base_queryset.filter(
                             school=school,
-                            receipt_number=anchor.receipt_number,
+                            collection_number=current_collection,
                         ))
-                        if current_receipt
+                        if current_collection
                         else [anchor]
                     )
-                else:
-                    current_receipt = receipt_number
+
+                elif collection_number:
+                    current_collection = collection_number
                     receipt_rows = list(base_queryset.filter(
+                        school=school,
+                        collection_number=collection_number,
+                    ))
+
+                else:
+                    matches = list(base_queryset.filter(
                         school=school,
                         receipt_number=receipt_number,
                     ))
+                    collections = {row.collection_number for row in matches}
+
+                    if len(collections) > 1:
+                        return CustomResponse.errorResponse(
+                            description=(
+                                "This receipt number belongs to more than one "
+                                "collection. Send collection_number instead."
+                            )
+                        )
+
+                    current_collection = next(iter(collections), None)
+                    receipt_rows = matches
 
                 if not receipt_rows:
                     return CustomResponse.errorResponse(
                         description="Payment not found."
                     )
+
+                current_receipt = receipt_rows[0].receipt_number
 
                 if any(row.is_cancelled for row in receipt_rows):
                     return CustomResponse.errorResponse(
@@ -6719,7 +6744,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
                         if part_mode not in receipt_modes:
                             return CustomResponse.errorResponse(
                                 description=(
-                                    f"This receipt has no {part_mode} part. "
+                                    f"This collection has no {part_mode} part. "
                                     f"Parts: {', '.join(receipt_modes)}."
                                 )
                             )
@@ -6729,7 +6754,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
                     else:
                         return CustomResponse.errorResponse(
                             description=(
-                                f"This receipt is split into "
+                                f"This collection is split into "
                                 f"{' + '.join(receipt_modes)}. Send part_mode "
                                 "to choose which part to edit."
                             )
@@ -6749,7 +6774,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
                     elif new_mode and new_mode in receipt_modes:
                         return CustomResponse.errorResponse(
                             description=(
-                                f"This receipt already has a {new_mode} part. "
+                                f"This collection already has a {new_mode} part. "
                                 "Edit that part instead."
                             )
                         )
@@ -6821,11 +6846,19 @@ class StudentFeePaymentUpdateAPIView(APIView):
                     )
 
                 if (
-                    "receipt_number" in receipt_changes
-                    and StudentFeePayment.objects.filter(
-                        school=school,
-                        receipt_number=receipt_changes["receipt_number"],
-                    ).exists()
+                    receipt_changes.get("receipt_number")
+                    and (
+                        receipt_number_in_use(
+                            school,
+                            receipt_changes["receipt_number"],
+                            exclude_collection=current_collection,
+                        )
+                        if current_collection
+                        else StudentFeePayment.objects.filter(
+                            school=school,
+                            receipt_number=receipt_changes["receipt_number"],
+                        ).exclude(id__in=[row.id for row in receipt_rows]).exists()
+                    )
                 ):
                     return CustomResponse.errorResponse(
                         description="New receipt number already exists."
@@ -6871,12 +6904,16 @@ class StudentFeePaymentUpdateAPIView(APIView):
             application_logger.warning(
                 "student_fee_payment_update_integrity_error",
                 school_id=str(school.id),
+                collection_number=collection_number,
                 receipt_number=receipt_number,
                 error=str(exc),
             )
 
             return CustomResponse.errorResponse(
-                description="New receipt number already exists."
+                description=(
+                    "This change conflicts with another payment. "
+                    "Please check the receipt number and try again."
+                )
             )
 
         except Exception:
@@ -6904,6 +6941,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
         audit_logger.info(
             "student_fee_payment_edited",
             school_id=str(school.id),
+            collection_number=first_row.collection_number,
             receipt_number=first_row.receipt_number,
             part_mode=selected_mode,
             student_id=str(student.id),
@@ -6918,6 +6956,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
         application_logger.info(
             "student_fee_payment_updated",
             school_id=str(school.id),
+            collection_number=first_row.collection_number,
             old_receipt_number=current_receipt or None,
             receipt_number=first_row.receipt_number,
             part_mode=selected_mode,
@@ -6931,6 +6970,7 @@ class StudentFeePaymentUpdateAPIView(APIView):
             data={
                 "student_id": str(student.id),
                 "student_name": student.name,
+                "collection_number": first_row.collection_number,
                 "receipt_number": first_row.receipt_number,
                 "payment_date": first_row.payment_date.isoformat(),
                 "remarks": first_row.remarks,
@@ -6947,9 +6987,22 @@ class StudentFeePaymentUpdateAPIView(APIView):
             },
         )
 
+
 class StudentFeePaymentListAPIView(APIView):
+    """
+    GET fee/payments?page=1&page_size=20
+
+    Row view (default):        one page = page_size payment rows
+    group_by=collection:       one page = page_size COLLECTIONS
+                               (a collection is never split across pages)
+
+    `total` (top level) = number of rows / collections across all pages.
+    `data.total_amount` = sum of the whole filtered result, not just the page.
+    """
+
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_fee_payment.view"
+    pagination_class = CustomPageNumberPagination
 
     def get(self, request):
         school = request.school
@@ -6958,10 +7011,14 @@ class StudentFeePaymentListAPIView(APIView):
         grade_id = params.get("grade_id")
         student_id = params.get("student_id")
         receipt_number = params.get("receipt_number")
+        collection_number = params.get("collection_number")
         payment_mode = params.get("payment_mode")
         start_date = params.get("start_date")
         end_date = params.get("end_date")
         group_by = params.get("group_by")
+
+        if group_by == "receipt":
+            group_by = "collection"
 
         if school is None:
             return CustomResponse.errorResponse(
@@ -7005,9 +7062,9 @@ class StudentFeePaymentListAPIView(APIView):
                 description="Invalid payment mode."
             )
 
-        if group_by not in (None, "", "receipt"):
+        if group_by not in (None, "", "collection"):
             return CustomResponse.errorResponse(
-                description="Invalid group_by. Use receipt."
+                description="Invalid group_by. Use collection."
             )
 
         grade_uuid = parse_uuid(grade_id) if grade_id else None
@@ -7042,16 +7099,24 @@ class StudentFeePaymentListAPIView(APIView):
             if receipt_number:
                 queryset = queryset.filter(receipt_number__icontains=receipt_number)
 
+            if collection_number:
+                queryset = queryset.filter(collection_number=collection_number.strip())
+
             if payment_mode:
-                if group_by == "receipt":
-                    # Keep whole receipts that CONTAIN this mode, so a split
-                    # receipt still shows all its parts.
-                    receipts_with_mode = (
+                if group_by == "collection":
+                    # Keep whole collections that CONTAIN this mode, so a
+                    # split collection still shows all its parts.
+                    collections_with_mode = (
                         StudentFeePayment.objects
-                        .filter(school=school, payment_mode=payment_mode, is_cancelled=False)
-                        .values("receipt_number")
+                        .filter(
+                            school=school,
+                            payment_mode=payment_mode,
+                            is_cancelled=False,
+                            collection_number__isnull=False,
+                        )
+                        .values("collection_number")
                     )
-                    queryset = queryset.filter(receipt_number__in=receipts_with_mode)
+                    queryset = queryset.filter(collection_number__in=collections_with_mode)
                 else:
                     queryset = queryset.filter(payment_mode=payment_mode)
 
@@ -7062,13 +7127,52 @@ class StudentFeePaymentListAPIView(APIView):
                 queryset = queryset.filter(payment_date__date__lte=parsed_end_date)
 
             total_amount = queryset.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
-            rows = list(queryset)
+            paginator = self.pagination_class()
 
-            if group_by == "receipt":
-                data = self.build_receipts(rows, total_amount)
+            if group_by == "collection":
+                # Paginate collection KEYS, then load only their rows.
+                # Rows not yet backfilled (collection_number NULL) use
+                # their own id as key, so they are not merged together.
+                collection_keys = (
+                    queryset
+                    .annotate(
+                        group_key=Coalesce(
+                            "collection_number",
+                            Cast("id", output_field=CharField()),
+                        )
+                    )
+                    .values("group_key")
+                    .annotate(
+                        latest_date=Max("payment_date"),
+                        latest_created=Max("created_at"),
+                    )
+                    .order_by("-latest_date", "-latest_created", "group_key")
+                )
+
+                total = collection_keys.count()
+                page_keys = paginator.paginate_queryset(collection_keys, request, view=self)
+                page_keys = [item["group_key"] for item in (page_keys or collection_keys)]
+
+                rows = list(
+                    queryset
+                    .annotate(
+                        group_key=Coalesce(
+                            "collection_number",
+                            Cast("id", output_field=CharField()),
+                        )
+                    )
+                    .filter(group_key__in=page_keys)
+                )
+
+                data = self.build_collections(rows, total_amount, total, page_keys)
+
             else:
+                total = queryset.count()
+                page = paginator.paginate_queryset(queryset, request, view=self)
+                rows = list(page if page is not None else queryset)
+
                 data = {
-                    "total_count": len(rows),
+                    "total_count": total,
                     "total_amount": str(total_amount),
                     "payments": [self.row_data(row) for row in rows],
                 }
@@ -7088,6 +7192,7 @@ class StudentFeePaymentListAPIView(APIView):
             "student_fee_payment_list_fetched",
             school_id=str(school.id),
             row_count=len(rows),
+            total=total,
             total_amount=str(total_amount),
             group_by=group_by,
             requested_by=str(request.user.id),
@@ -7096,6 +7201,7 @@ class StudentFeePaymentListAPIView(APIView):
         return CustomResponse.successResponse(
             description="Student fee payments fetched successfully.",
             data=data,
+            total=total,
         )
 
     # --------------------------------------------------
@@ -7120,6 +7226,7 @@ class StudentFeePaymentListAPIView(APIView):
 
         return {
             "payment_id": str(payment.id),
+            "collection_number": payment.collection_number,
             "receipt_number": payment.receipt_number,
             "student": cls.student_data(student),
             "grade": cls.student_data(student)["grade"],   # kept for old frontend
@@ -7148,17 +7255,18 @@ class StudentFeePaymentListAPIView(APIView):
         }
 
     @classmethod
-    def build_receipts(cls, rows, total_amount):
-        receipts = {}
+    def build_collections(cls, rows, total_amount, total, page_keys):
+        collections = {key: [] for key in page_keys}   # keeps page order
 
         for row in rows:
-            # Rows without a receipt number stay on their own.
-            key = row.receipt_number or f"__row__{row.id}"
-            receipts.setdefault(key, []).append(row)
+            collections[row.group_key].append(row)
 
         results = []
 
-        for receipt_rows in receipts.values():
+        for receipt_rows in collections.values():
+            if not receipt_rows:
+                continue
+
             first = receipt_rows[0]
             student = first.student_fee.student
 
@@ -7175,6 +7283,7 @@ class StudentFeePaymentListAPIView(APIView):
                 entry["amount"] += row.amount
 
             results.append({
+                "collection_number": first.collection_number,
                 "receipt_number": first.receipt_number or None,
                 "payment_date": first.payment_date,
                 "student": cls.student_data(student),
@@ -7194,7 +7303,7 @@ class StudentFeePaymentListAPIView(APIView):
             })
 
         return {
-            "total_count": len(results),
+            "total_count": total,
             "total_amount": str(total_amount),
-            "receipts": results,
+            "collections": results,
         }

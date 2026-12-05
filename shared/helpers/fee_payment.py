@@ -123,3 +123,30 @@ def utr_used_by_other_payment(school, utr_number, exclude_payment_ids=None):
 
     return queryset.exists()
 
+import uuid
+
+
+def new_collection_number():
+    """COL- + 12 hex chars, e.g. COL-8F3A1C9E2B7D (same style as TXN-...)."""
+    return f"COL-{uuid.uuid4().hex[:12].upper()}"
+
+
+def receipt_number_in_use(school, receipt_number, exclude_collection=None):
+    """
+    A paper receipt number may belong to only one collection.
+    Rows of the collection being edited are excluded.
+    """
+    from apps.fee.models import StudentFeePayment
+
+    if not receipt_number:
+        return False
+
+    queryset = StudentFeePayment.objects.filter(
+        school=school,
+        receipt_number=receipt_number,
+    )
+
+    if exclude_collection:
+        queryset = queryset.exclude(collection_number=exclude_collection)
+
+    return queryset.exists()
