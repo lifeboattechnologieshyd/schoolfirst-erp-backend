@@ -88,6 +88,10 @@ class CreateFeeTypeAPIView(APIView):
             "is_optional",
             False,
         )
+        is_transport = request.data.get(
+            "is_transport",
+            False,
+        )
 
         refund_type = request.data.get(
             "refund_type",
@@ -115,6 +119,7 @@ class CreateFeeTypeAPIView(APIView):
             name=name,
             note=note,
             is_optional=is_optional,
+            is_transport=is_transport,
             refund_type=refund_type,
         )
 
@@ -366,6 +371,10 @@ class UpdateFeeTypeAPIView(APIView):
         if "is_active" in request.data:
             fee_type.is_active = request.data.get(
                 "is_active"
+            )
+        if "is_transport" in request.data:
+            fee_type.is_transport = request.data.get(
+                "is_transport"
             )
 
         fee_type.save()
