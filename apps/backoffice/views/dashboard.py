@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal
 
-from django.db.models import Count, DecimalField, F, Q, Sum, Value, Avg
+from django.db.models import Count, DecimalField, F, Q, Sum, Value, Avg, Max, Min, ExpressionWrapper
 from django.db.models.functions import Coalesce, TruncMonth
 
 from apps.activities.models import Activities
@@ -10,10 +10,11 @@ from apps.bulletin.models import Bulletin
 from apps.calendar.models import CalendarEvent, AcademicCalendarHoliday
 from apps.core.models import UserRoles, Permissions
 from apps.edutainment.models import Feed
-from apps.examination.models import Examination
+from apps.examination.models import Examination, ExaminationResult
 from apps.fee.models import StudentFee, StudentFeePayment
 from apps.ptm.models import ParentTeacherMeeting
-from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner, StaffDocument, Grade, SchoolDocument
+from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner, StaffDocument, Grade, SchoolDocument, \
+    Section
 
 import uuid
 from datetime import datetime, time, timedelta
