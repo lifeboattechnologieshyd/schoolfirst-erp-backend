@@ -3809,6 +3809,8 @@ class UpdateRouteStopAPIView(APIView):
             application_logger.exception(
                 "route_stop_update_failed",
                 requested_by=str(request.user.id),
+                error=str(e),
+
             )
 
 
