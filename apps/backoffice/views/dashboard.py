@@ -25,6 +25,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
 from apps.homework.models import Homework, HomeworkSubmission
+from apps.timetable.models import TimetableEntry, Timetable
 from shared.helpers import get_user_permissions
 from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse
@@ -1995,3 +1996,249 @@ class ExamResultsAnalyticsAPIView(APIView):
             description="Results analytics fetched successfully.",
         )
 
+
+
+
+SPARKLINE_POINTS = 7
+
+
+def staff_queryset(school, branch_id=None):
+    queryset = Staff.objects.filter(school=school, status=Staff.Status.ACTIVE)
+    if branch_id:
+        queryset = queryset.filter(branch_id=branch_id)
+    return queryset
+
+
+def headcount_trend(staff, today):
+    """Active staff who had joined by the end of each of the last N weeks."""
+    points = []
+    for weeks_back in range(SPARKLINE_POINTS - 1, -1, -1):
+        week_end = today - timedelta(days=7 * weeks_back)
+        points.append(staff.filter(joining_date__lte=week_end).count())
+    return points
+
+
+def build_staff_cards(school, staff, today):
+    teaching = staff.filter(staff_type=Staff.StaffType.TEACHER)
+    non_teaching = staff.exclude(staff_type=Staff.StaffType.TEACHER)
+
+    total = staff.count()
+
+    # ---------------- Present today + last 7 days -----------------
+    window_start = today - timedelta(days=SPARKLINE_POINTS - 1)
+
+    daily_present = {
+        row["attendance_date"]: row["present"]
+        for row in (
+            StaffAttendance.objects
+            .filter(
+                school=school,
+                staff__in=staff,
+                attendance_date__range=(window_start, today),
+            )
+            .values("attendance_date")
+            .annotate(present=Count("id", filter=Q(status__in=STAFF_PRESENT_STATUSES)))
+            .order_by()
+        )
+    }
+
+    present_today = daily_present.get(today, 0)
+    marked_today = StaffAttendance.objects.filter(
+        school=school, staff__in=staff, attendance_date=today,
+    ).count()
+
+    # ---------------- On leave today + last 7 days ----------------
+    leave_days = (
+        LeaveDay.objects
+        .filter(
+            leave__school=school,
+            leave__applicant_type=Leave.ApplicantType.STAFF,
+            leave__status=Leave.LeaveStatus.APPROVED,
+            leave__staff__in=staff,
+            leave_date__range=(window_start, today),
+        )
+        .select_related("leave")
+    )
+
+    on_leave_by_day = {}
+    today_by_type = {}
+    today_staff = set()
+
+    for leave_day in leave_days:
+        on_leave_by_day.setdefault(leave_day.leave_date, set()).add(leave_day.leave.staff_id)
+
+        if leave_day.leave_date == today and leave_day.leave.staff_id not in today_staff:
+            today_staff.add(leave_day.leave.staff_id)
+            leave_type = leave_day.leave.leave_type
+            today_by_type[leave_type] = today_by_type.get(leave_type, 0) + 1
+
+    leave_type_labels = dict(Leave.LeaveType.choices)
+
+    pending_requests = Leave.objects.filter(
+        school=school,
+        applicant_type=Leave.ApplicantType.STAFF,
+        status=Leave.LeaveStatus.PENDING,
+        staff__in=staff,
+    ).count()
+
+    days = [window_start + timedelta(days=i) for i in range(SPARKLINE_POINTS)]
+
+    return {
+        "total_staff": {
+            "count": total,
+            "trend": headcount_trend(staff, today),
+        },
+        "teaching_staff": {
+            "count": teaching.count(),
+            "trend": headcount_trend(teaching, today),
+        },
+        "non_teaching_staff": {
+            "count": non_teaching.count(),
+            "trend": headcount_trend(non_teaching, today),
+            "by_type": [
+                {"staff_type": row["staff_type"],
+                 "label": dict(Staff.StaffType.choices).get(row["staff_type"], row["staff_type"]),
+                 "count": row["count"]}
+                for row in non_teaching.values("staff_type").annotate(count=Count("id")).order_by("-count")
+            ],
+        },
+        "present_today": {
+            "count": present_today,
+            "percentage": percent(present_today, total),
+            "attendance_marked": marked_today > 0,
+            "trend": [daily_present.get(day, 0) for day in days],
+        },
+        "on_leave": {
+            "count": len(today_staff),
+            "by_type": [
+                {"leave_type": leave_type,
+                 "label": leave_type_labels.get(leave_type, leave_type),
+                 "count": count}
+                for leave_type, count in sorted(today_by_type.items(), key=lambda item: -item[1])
+            ],
+            "pending_requests": pending_requests,
+            "trend": [len(on_leave_by_day.get(day, set())) for day in days],
+        },
+        "trend_dates": days,
+    }
+
+
+def build_staff_by_department(school, staff, academic_year):
+    """
+    Teachers  -> their main subject (the subject they teach most periods
+                 of in the active timetable of the academic year).
+    Others    -> their department (Administration, Accounts, ...), or
+                 staff type when no department is set.
+    """
+    teachers = staff.filter(staff_type=Staff.StaffType.TEACHER)
+    non_teaching = staff.exclude(staff_type=Staff.StaffType.TEACHER)
+
+    entries = TimetableEntry.objects.filter(
+        teacher__in=teachers,
+        status=TimetableEntry.Status.ACTIVE,
+        timetable__school=school,
+        timetable__status=Timetable.Status.ACTIVE,
+    )
+
+    if academic_year:
+        entries = entries.filter(timetable__academic_year=academic_year)
+
+    # teacher -> {subject: periods}
+    periods = {}
+    for row in (
+        entries
+        .values("teacher_id", "subject_id", "subject__name")
+        .annotate(periods=Count("id"))
+        .order_by()
+    ):
+        periods.setdefault(row["teacher_id"], []).append(row)
+
+    groups = {}
+
+    def add(key, label, kind):
+        entry = groups.setdefault(key, {"key": key, "label": label, "type": kind, "count": 0})
+        entry["count"] += 1
+
+    for teacher_id in teachers.values_list("id", flat=True):
+        subjects = periods.get(teacher_id)
+        if subjects:
+            main = max(subjects, key=lambda row: (row["periods"], row["subject__name"]))
+            add(f"subject:{main['subject_id']}", main["subject__name"], "SUBJECT")
+        else:
+            add("subject:unassigned", "Teachers (no timetable)", "UNASSIGNED")
+
+    department_labels = dict(Staff.Department.choices)
+    type_labels = dict(Staff.StaffType.choices)
+
+    for department, staff_type in non_teaching.values_list("department", "staff_type"):
+        if department:
+            add(f"department:{department}", department_labels.get(department, department), "DEPARTMENT")
+        else:
+            add(f"type:{staff_type}", type_labels.get(staff_type, staff_type), "STAFF_TYPE")
+
+    items = sorted(groups.values(), key=lambda item: (-item["count"], item["label"]))
+    largest = items[0]["count"] if items else 0
+
+    for item in items:
+        # bar width relative to the biggest group
+        item["bar_percentage"] = percent(item["count"], largest)
+
+    return items
+
+
+class StaffDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "staff.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        today = get_school_now().date()
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+            staff = staff_queryset(school, branch_id)
+
+            data = {
+                "date": today,
+                "branch_id": str(branch_id) if branch_id else None,
+                "academic_year": (
+                    {"id": str(academic_year.id), "name": academic_year.name}
+                    if academic_year else None
+                ),
+                "cards": build_staff_cards(school, staff, today),
+                "staff_by_department": build_staff_by_department(school, staff, academic_year),
+            }
+
+        except Exception:
+            application_logger.exception(
+                "staff_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch staff dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "staff_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            total_staff=data["cards"]["total_staff"]["count"],
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Staff dashboard fetched successfully.",
+        )

@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "9b24a309-2bd4-4a30-a787-af4f27da89e3",
+    "_postman_id": "c7b0d506-5b39-4e60-bada-3043e0d69c10",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9415,6 +9415,37 @@
               ]
             },
             "description": "View: ExamResultsAnalyticsAPIView (apps.backoffice.views.dashboard)\nPermission: examination_result.analytics\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Staff Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/staff",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "staff"
+              ]
+            },
+            "description": "View: StaffDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: staff.dashboard\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
