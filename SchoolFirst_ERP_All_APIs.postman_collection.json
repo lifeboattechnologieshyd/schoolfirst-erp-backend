@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "726e344d-030e-4c7c-a6a8-615eda43d396",
+    "_postman_id": "bcc610c4-6dbc-4143-92ce-d548dc280498",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9344,6 +9344,31 @@
             },
             "description": "View: HomeworkDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: homework.view\nBody/query fields are read from the code; example values are placeholders."
           }
+        },
+        {
+          "name": "Principal Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/principal/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "principal",
+                "dashboard"
+              ]
+            },
+            "description": "View: PrincipalDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: dashboard.principal\nBody/query fields are read from the code; example values are placeholders."
+          }
         }
       ]
     },
@@ -11224,7 +11249,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"is_optional\": false,\n  \"refund_type\": \"Sample refund type\",\n  \"note\": \"Sample note\",\n  \"name\": \"Sample name\"\n}",
+              "raw": "{\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"is_optional\": false,\n  \"is_transport\": false,\n  \"refund_type\": \"Sample refund type\",\n  \"note\": \"Sample note\",\n  \"name\": \"Sample name\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -11320,7 +11345,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Sample name\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"refund_type\": \"Sample refund type\",\n  \"is_optional\": false,\n  \"note\": \"Sample note\",\n  \"is_active\": false\n}",
+              "raw": "{\n  \"name\": \"Sample name\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"refund_type\": \"Sample refund type\",\n  \"is_optional\": false,\n  \"note\": \"Sample note\",\n  \"is_active\": false,\n  \"is_transport\": false\n}",
               "options": {
                 "raw": {
                   "language": "json"

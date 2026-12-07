@@ -5,10 +5,10 @@ from django.db.models import Count, DecimalField, F, Q, Sum, Value
 from django.db.models.functions import Coalesce, TruncMonth
 
 from apps.activities.models import Activities
-from apps.attendance.models import Leave, StudentAttendance
+from apps.attendance.models import Leave, StudentAttendance, LeaveDay, StaffAttendance
 from apps.bulletin.models import Bulletin
 from apps.calendar.models import CalendarEvent
-from apps.core.models import UserRoles
+from apps.core.models import UserRoles, Permissions
 from apps.edutainment.models import Feed
 from apps.fee.models import StudentFee, StudentFeePayment
 from apps.ptm.models import ParentTeacherMeeting
@@ -24,6 +24,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
 from apps.homework.models import Homework, HomeworkSubmission
+from shared.helpers import get_user_permissions
 from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse
 from shared.permissions import HasPermission
@@ -1190,3 +1191,323 @@ class HomeworkDashboardAPIView(APIView):
                 description="Unable to fetch homework dashboard.",
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+
+LEAVE_PREVIEW_LIMIT = 2
+
+STAFF_PRESENT_STATUSES = [
+    StaffAttendance.AttendanceStatus.PRESENT,
+    StaffAttendance.AttendanceStatus.LATE,
+    StaffAttendance.AttendanceStatus.HALF_DAY,
+]
+
+
+def get_daypart_greeting(now):
+    if now.hour < 12:
+        return "Good morning"
+    if now.hour < 17:
+        return "Good afternoon"
+    return "Good evening"
+
+
+def initials(name):
+    parts = [part for part in (name or "").split() if part]
+    return "".join(part[0] for part in parts[:2]).upper() or None
+
+
+def percent(part, whole):
+    return round(part * 100 / whole) if whole else 0
+
+
+# ---------------------------------------------------------------------
+# School today: students + staff present
+# ---------------------------------------------------------------------
+def build_school_today(school, academic_year, today):
+    students = Student.objects.filter(
+        school=school,
+        status=Student.Status.ACTIVE,
+    )
+
+    if academic_year:
+        students = students.filter(academic_year=academic_year)
+
+    total_students = students.count()
+
+    student_attendance = StudentAttendance.objects.filter(
+        school=school,
+        attendance_date=today,
+        student__in=students,
+    ).aggregate(
+        marked=Count("id"),
+        present=Count("id", filter=Q(status__in=PRESENT_STATUSES)),
+    )
+
+    staff = Staff.objects.filter(
+        school=school,
+        status=Staff.Status.ACTIVE,
+    )
+
+    total_staff = staff.count()
+
+    staff_attendance = StaffAttendance.objects.filter(
+        school=school,
+        attendance_date=today,
+        staff__in=staff,
+    ).aggregate(
+        marked=Count("id"),
+        present=Count("id", filter=Q(status__in=STAFF_PRESENT_STATUSES)),
+    )
+
+    students_present = student_attendance["present"]
+    staff_present = staff_attendance["present"]
+
+    return {
+        "date": today,
+        # Headline chip: "96% present" = students present today
+        "present_percentage": percent(students_present, total_students),
+        "students": {
+            "present": students_present,
+            "total": total_students,
+            "percentage": percent(students_present, total_students),
+            "marked": student_attendance["marked"],
+            # False before any class has marked attendance today
+            "attendance_marked": student_attendance["marked"] > 0,
+        },
+        "staff": {
+            "present": staff_present,
+            "total": total_staff,
+            "percentage": percent(staff_present, total_staff),
+            "marked": staff_attendance["marked"],
+            "attendance_marked": staff_attendance["marked"] > 0,
+        },
+    }
+
+
+# ---------------------------------------------------------------------
+# Leave requests: pending STAFF leaves wait for the principal
+# ---------------------------------------------------------------------
+def build_leave_requests(school, today):
+    pending = (
+        Leave.objects
+        .filter(
+            school=school,
+            applicant_type=Leave.ApplicantType.STAFF,
+            status=Leave.LeaveStatus.PENDING,
+            staff__isnull=False,
+        )
+        .select_related("staff")
+        .order_by("start_date", "created_at")
+    )
+
+    pending_count = pending.count()
+
+    # Approved leave covering today (leave dates can be non-consecutive,
+    # so check LeaveDay, not start/end dates).
+    staff_on_leave_today = (
+        LeaveDay.objects
+        .filter(
+            leave__school=school,
+            leave__applicant_type=Leave.ApplicantType.STAFF,
+            leave__status=Leave.LeaveStatus.APPROVED,
+            leave_date=today,
+        )
+        .values("leave__staff_id")
+        .distinct()
+        .count()
+    )
+
+    student_pending_count = Leave.objects.filter(
+        school=school,
+        applicant_type=Leave.ApplicantType.STUDENT,
+        status=Leave.LeaveStatus.PENDING,
+    ).count()
+
+    items = []
+
+    for leave in pending[:LEAVE_PREVIEW_LIMIT]:
+        staff = leave.staff
+
+        items.append({
+            "id": str(leave.id),
+            "staff": {
+                "id": str(staff.id),
+                "name": staff.name,
+                "initials": initials(staff.name),
+                "profile_image": staff.profile_image,
+                "staff_type": staff.staff_type,
+                "staff_type_label": staff.get_staff_type_display(),
+                "department": staff.department,
+                "department_label": (
+                    staff.get_department_display() if staff.department else None
+                ),
+            },
+            "leave_type": leave.leave_type,
+            "leave_type_label": leave.get_leave_type_display(),
+            "total_days": float(leave.total_days),
+            "start_date": leave.start_date,
+            "end_date": leave.end_date,
+            "reason": leave.reason,
+            "has_attachment": bool(leave.pdf),
+            "applied_at": leave.created_at,
+        })
+
+    return {
+        "pending_count": pending_count,
+        "staff_on_leave_today": staff_on_leave_today,
+        "student_pending_count": student_pending_count,
+        "items": items,
+        # Approve / Decline -> PUT staff/leave/review/<id>
+        #   { "status": "APPROVED" | "REJECTED", "review_remarks": "" }
+    }
+
+
+# ---------------------------------------------------------------------
+# Modules grid + quick actions, from the user's permissions
+# ---------------------------------------------------------------------
+def build_access(user, school):
+    is_superadmin = UserRoles.objects.filter(
+        user=user,
+        role__role_name="SUPERADMIN",
+    ).exists()
+
+    permission_names = (
+        None if is_superadmin
+        else set(get_user_permissions(user, school_id=school.id))
+    )
+
+    permissions = Permissions.objects.select_related("module", "module__parent")
+
+    if permission_names is not None:
+        permissions = permissions.filter(permission_name__in=permission_names)
+
+    modules = {}
+
+    for permission in permissions:
+        module = permission.module
+
+        if module is None:
+            continue
+
+        top = module.parent or module   # show top-level modules only
+        modules.setdefault(top.id, {
+            "id": str(top.id),
+            "name": top.module_name,
+        })
+
+    def can(name):
+        return is_superadmin or name in permission_names
+
+    return {
+        "modules": sorted(modules.values(), key=lambda item: item["name"]),
+        "quick_actions": {
+            # Both open bulletin create; emergency = priority URGENT
+            "can_announce": can("bulletin.create"),
+            "can_emergency_broadcast": can("bulletin.create"),
+            "can_review_staff_leave": can("staff_leave.review"),
+        },
+    }
+
+
+class PrincipalDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "dashboard.principal"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(
+                description="School not found."
+            )
+
+        user = request.user
+        now = get_school_now()
+        today = now.date()
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            staff_profile = (
+                Staff.objects
+                .filter(user=user, school=school, status=Staff.Status.ACTIVE)
+                .first()
+            )
+
+            full_name = " ".join(
+                part for part in [user.first_name, user.last_name] if part
+            )
+
+            role_names = list(
+                UserRoles.objects
+                .filter(Q(school=school) | Q(school__isnull=True), user=user)
+                .values_list("role__role_name", flat=True)
+            )
+
+            access = build_access(user, school)
+
+            data = {
+                "header": {
+                    "greeting": get_daypart_greeting(now),
+                    "date": today,
+                    "time": now.strftime("%H:%M"),
+                    "user": {
+                        "id": str(user.id),
+                        "name": (
+                            staff_profile.name if staff_profile
+                            else (full_name or None)
+                        ),
+                        "initials": initials(
+                            staff_profile.name if staff_profile else full_name
+                        ),
+                        "profile_image": (
+                            staff_profile.profile_image if staff_profile else None
+                        ),
+                        "designation": (
+                            staff_profile.get_staff_type_display()
+                            if staff_profile else None
+                        ),
+                        "roles": role_names,
+                    },
+                    "school": {
+                        "id": str(school.id),
+                        "name": school.name,
+                        "code": school.code,
+                        "logo": school.logo,
+                    },
+                    "academic_year": (
+                        {"id": str(academic_year.id), "name": academic_year.name}
+                        if academic_year else None
+                    ),
+                },
+                "school_today": build_school_today(school, academic_year, today),
+                "leave_requests": build_leave_requests(school, today),
+                # No maintenance / ticket model in the project yet.
+                "maintenance": None,
+                "quick_actions": access["quick_actions"],
+                "modules": access["modules"],
+            }
+
+        except Exception:
+            application_logger.exception(
+                "principal_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(user.id),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to fetch dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "principal_dashboard_fetched",
+            school_id=str(school.id),
+            requested_by=str(user.id),
+            pending_leaves=data["leave_requests"]["pending_count"],
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Dashboard fetched successfully.",
+        )
