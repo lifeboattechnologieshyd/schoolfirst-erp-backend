@@ -1359,7 +1359,7 @@ def build_leave_requests(school, today):
     return {
         "pending_count": pending_count,
         "staff_on_leave_today": staff_on_leave_today,
-        "student_pending_count": student_pending_count,
+        # "student_pending_count": student_pending_count,
         "items": items,
         # Approve / Decline -> PUT staff/leave/review/<id>
         #   { "status": "APPROVED" | "REJECTED", "review_remarks": "" }
