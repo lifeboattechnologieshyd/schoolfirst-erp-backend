@@ -52,8 +52,8 @@ def validate_payment_references(payment_mode, data):
     if payment_mode in UTR_MODES:
         utr = normalize_utr(data.get("utr_number"))
 
-        if not utr:
-            return None, f"UTR number is required for {payment_mode} payments."
+        # if not utr:
+        #     return None, f"UTR number is required for {payment_mode} payments."
 
         if not UTR_PATTERN.match(utr):
             return None, "Invalid UTR number. Use 12 to 22 letters or digits."
