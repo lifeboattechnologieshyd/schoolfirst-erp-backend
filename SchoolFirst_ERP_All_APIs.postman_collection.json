@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "cbd87491-464b-47be-820c-1a6823ebf6c0",
+    "_postman_id": "9b24a309-2bd4-4a30-a787-af4f27da89e3",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9368,6 +9368,53 @@
               ]
             },
             "description": "View: PrincipalDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: dashboard.principal\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Exam Results Analytics [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/exam",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "exam"
+              ],
+              "query": [
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academicYearId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "grade_ids",
+                  "value": "{{gradeId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "examination_id",
+                  "value": "{{examinationId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "include_draft",
+                  "value": "Sample include draft",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: ExamResultsAnalyticsAPIView (apps.backoffice.views.dashboard)\nPermission: examination_result.analytics\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]

@@ -26,7 +26,8 @@ from apps.backoffice.views.curriculum import CurriculumListAPIView, CurriculumCr
     CurriculumLessonPageUpdateAPIView, CurriculumLessonPageDeleteAPIView, CurriculumPageContentListAPIView, \
     CurriculumPageContentCreateAPIView, CurriculumPageContentUpdateAPIView, CurriculumPageContentDeleteAPIView, \
     DownloadCurriculumLessonTemplateAPIView, BulkUploadCurriculumLessonAPIView
-from apps.backoffice.views.dashboard import SchoolDashboardAPIView, HomeworkDashboardAPIView, PrincipalDashboardAPIView
+from apps.backoffice.views.dashboard import SchoolDashboardAPIView, HomeworkDashboardAPIView, PrincipalDashboardAPIView, \
+    ExamResultsAnalyticsAPIView
 from apps.backoffice.views.edutainment import  \
     FeedCategoryDetailAPIView, DIYMaterialsAPIView, DIYStepsAPIView, \
     DIYContentUpdateAPIView, FeedCategoryCreateAPIView, FeedCategoryListAPIView, FeedCreateAPIView, FeedListAPIView, \
@@ -905,6 +906,8 @@ urlpatterns = [
     path("dashboard/homework", HomeworkDashboardAPIView.as_view(),),
 
     path("principal/dashboard", PrincipalDashboardAPIView.as_view(),),
+
+    path("dashboard/exam",ExamResultsAnalyticsAPIView.as_view()),
 
 
     path("messaging/inbox", TeacherInboxAPIView.as_view(),),

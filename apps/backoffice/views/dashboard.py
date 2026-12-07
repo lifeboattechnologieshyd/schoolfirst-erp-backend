@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal
 
-from django.db.models import Count, DecimalField, F, Q, Sum, Value
+from django.db.models import Count, DecimalField, F, Q, Sum, Value, Avg
 from django.db.models.functions import Coalesce, TruncMonth
 
 from apps.activities.models import Activities
@@ -10,6 +10,7 @@ from apps.bulletin.models import Bulletin
 from apps.calendar.models import CalendarEvent
 from apps.core.models import UserRoles, Permissions
 from apps.edutainment.models import Feed
+from apps.examination.models import Examination
 from apps.fee.models import StudentFee, StudentFeePayment
 from apps.ptm.models import ParentTeacherMeeting
 from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner
@@ -1511,3 +1512,486 @@ class PrincipalDashboardAPIView(APIView):
             data=data,
             description="Dashboard fetched successfully.",
         )
+
+
+
+ANALYTICS_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+
+# Status chips (class / subject average %)
+STATUS_BANDS = [
+    (Decimal("75"), "EXCELLENT", "Excellent"),
+    (Decimal("65"), "GOOD", "Good"),
+    (Decimal("50"), "AVERAGE", "Average"),
+    (Decimal("0"), "NEEDS_ATTENTION", "Needs attention"),
+]
+
+PERCENT_FIELD = DecimalField(max_digits=7, decimal_places=2)
+
+
+def _round(value, places=1):
+    if value is None:
+        return None
+    return float(round(Decimal(value), places))
+
+
+def performance_status(average):
+    if average is None:
+        return None
+    for minimum, code, label in STATUS_BANDS:
+        if Decimal(average) >= minimum:
+            return {"code": code, "label": label}
+    return None
+
+
+def current_academic_year(school):
+    today = timezone.now().astimezone(ANALYTICS_TIME_ZONE).date()
+    years = AcademicYear.objects.filter(school=school)
+
+    return (
+        years.filter(start_date__lte=today, end_date__gte=today)
+        .order_by("-start_date").first()
+        or years.order_by("-start_date").first()
+    )
+
+
+def results_queryset(school, include_draft, grade_ids):
+    """Results with a percentage and a pass flag per subject paper."""
+    queryset = ExaminationResult.objects.filter(
+        examination__school=school,
+        examination_schedule__maximum_marks__gt=0,
+    )
+
+    if not include_draft:
+        queryset = queryset.filter(status=ExaminationResult.Status.PUBLISHED)
+
+    if grade_ids:
+        queryset = queryset.filter(examination_schedule__grade_id__in=grade_ids)
+
+    return queryset.annotate(
+        percentage=ExpressionWrapper(
+            F("marks_obtained") * Decimal("100")
+            / F("examination_schedule__maximum_marks"),
+            output_field=PERCENT_FIELD,
+        )
+    )
+
+
+def exam_student_rows(results):
+    """
+    One row per student: subjects written, subjects failed, average %.
+    A student passes the exam when no subject is below passing marks.
+    """
+    return list(
+        results
+        .values(
+            "student_id",
+            "examination_schedule__grade_id",
+            "examination_schedule__grade__name",
+            "examination_schedule__grade__display_order",
+            "student__section_id",
+            "student__section__name",
+        )
+        .annotate(
+            subjects=Count("id"),
+            failed=Count(
+                "id",
+                filter=Q(marks_obtained__lt=F("examination_schedule__passing_marks")),
+            ),
+            average=Avg("percentage"),
+        )
+    )
+
+
+def class_stats(student_rows):
+    """Group student rows into Class (grade) - Section."""
+    classes = {}
+
+    for row in student_rows:
+        key = (row["examination_schedule__grade_id"], row["student__section_id"])
+
+        entry = classes.setdefault(key, {
+            "grade_id": str(row["examination_schedule__grade_id"]),
+            "grade_name": row["examination_schedule__grade__name"],
+            "display_order": row["examination_schedule__grade__display_order"],
+            "section_id": (
+                str(row["student__section_id"]) if row["student__section_id"] else None
+            ),
+            "section_name": row["student__section__name"],
+            "students": 0,
+            "passed": 0,
+            "average_sum": Decimal("0"),
+        })
+
+        entry["students"] += 1
+        entry["passed"] += 1 if row["failed"] == 0 else 0
+        entry["average_sum"] += Decimal(row["average"] or 0)
+
+    result = {}
+
+    for key, entry in classes.items():
+        students = entry.pop("students")
+        passed = entry.pop("passed")
+        average = entry.pop("average_sum") / students if students else None
+
+        label = entry["grade_name"]
+        if entry["section_name"]:
+            label = f"{label} - {entry['section_name']}"
+
+        result[key] = {
+            **entry,
+            "label": label,
+            "students": students,
+            "average_percentage": _round(average),
+            "pass_rate": _round(Decimal(passed) * 100 / students) if students else None,
+            "status": performance_status(average),
+        }
+
+    return result
+
+
+def exam_summary(results):
+    """Pass rate + school average for one exam's results."""
+    rows = exam_student_rows(results)
+    students = len(rows)
+    passed = sum(1 for row in rows if row["failed"] == 0)
+    school_average = results.aggregate(value=Avg("percentage"))["value"]
+
+    return {
+        "rows": rows,
+        "students": students,
+        "passed": passed,
+        "pass_rate": _round(Decimal(passed) * 100 / students) if students else None,
+        "school_average": _round(school_average),
+    }
+
+
+class ExamResultsAnalyticsAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "examination_result.analytics"
+
+    def get(self, request):
+        school = request.school
+        params = request.query_params
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        include_draft = str(params.get("include_draft", "")).lower() in ("1", "true", "yes")
+
+        # ------------------------------------------------------------
+        # Filters
+        # ------------------------------------------------------------
+        academic_year_id = params.get("academic_year_id")
+
+        if academic_year_id:
+            academic_year_uuid = parse_uuid(academic_year_id)
+            if academic_year_uuid is None:
+                return CustomResponse.errorResponse(description="Invalid academic_year_id.")
+            academic_year = AcademicYear.objects.filter(
+                id=academic_year_uuid, school=school,
+            ).first()
+            if academic_year is None:
+                return CustomResponse.errorResponse(description="Academic year not found.")
+        else:
+            academic_year = current_academic_year(school)
+            if academic_year is None:
+                return CustomResponse.errorResponse(description="No academic year found.")
+
+        grade_ids = []
+        if params.get("grade_ids"):
+            for raw in str(params.get("grade_ids")).split(","):
+                grade_uuid = parse_uuid(raw.strip())
+                if grade_uuid is None:
+                    return CustomResponse.errorResponse(description=f"Invalid grade id: {raw}.")
+                grade_ids.append(grade_uuid)
+
+        application_logger.info(
+            "exam_results_analytics_requested",
+            school_id=str(school.id),
+            academic_year_id=str(academic_year.id),
+            examination_id=params.get("examination_id"),
+            grade_ids=[str(g) for g in grade_ids],
+            include_draft=include_draft,
+            requested_by=str(request.user.id),
+        )
+
+        try:
+            all_results = results_queryset(school, include_draft, grade_ids)
+            year_results = all_results.filter(examination__academic_year=academic_year)
+
+            # Exams of the year that have results, in date order (trend + dropdown)
+            exam_ids_with_results = set(
+                year_results.values_list("examination_id", flat=True).distinct()
+            )
+
+            exams = list(
+                Examination.objects
+                .filter(
+                    school=school,
+                    academic_year=academic_year,
+                    id__in=exam_ids_with_results,
+                )
+                .exclude(status=Examination.Status.CANCELLED)
+                .select_related("examination_type")
+                .order_by("start_date", "created_at")
+            )
+
+            filter_options = {
+                "academic_year": {"id": str(academic_year.id), "name": academic_year.name},
+                "examinations": [
+                    {
+                        "id": str(exam.id),
+                        "name": exam.name,
+                        "examination_type": exam.examination_type.name if exam.examination_type else None,
+                        "start_date": exam.start_date,
+                        "status": exam.status,
+                    }
+                    for exam in exams
+                ],
+                "grades": [
+                    {"id": str(grade.id), "name": grade.name}
+                    for grade in Grade.objects.filter(
+                        school=school, academic_year=academic_year,
+                    ).order_by("display_order", "name")
+                ],
+            }
+
+            if not exams:
+                return CustomResponse.successResponse(
+                    data={
+                        "filters": filter_options,
+                        "selected_examination": None,
+                        "summary": None,
+                        "class_performance": [],
+                        "term_trend": [],
+                        "subject_performance": [],
+                    },
+                    description="No results found for the selected filters.",
+                )
+
+            # Selected exam (Term dropdown) - default: latest with results
+            examination_id = params.get("examination_id")
+            if examination_id:
+                examination_uuid = parse_uuid(examination_id)
+                selected = next((e for e in exams if e.id == examination_uuid), None)
+                if selected is None:
+                    return CustomResponse.errorResponse(
+                        description="Examination not found or has no results for these filters."
+                    )
+            else:
+                selected = exams[-1]
+
+            selected_index = exams.index(selected)
+            previous = exams[selected_index - 1] if selected_index > 0 else None
+
+            # ------------------------------------------------------------
+            # Summary cards
+            # ------------------------------------------------------------
+            exam_results = year_results.filter(examination=selected)
+            current = exam_summary(exam_results)
+            current_classes = class_stats(current["rows"])
+
+            previous_summary = None
+            previous_classes = {}
+            if previous:
+                previous_summary = exam_summary(year_results.filter(examination=previous))
+                previous_classes = class_stats(previous_summary["rows"])
+
+            def change(now, before):
+                if now is None or before is None:
+                    return None
+                return _round(Decimal(str(now)) - Decimal(str(before)))
+
+            ranked_classes = sorted(
+                current_classes.values(),
+                key=lambda c: (c["average_percentage"] is None, -(c["average_percentage"] or 0)),
+            )
+
+            top_class = ranked_classes[0] if ranked_classes else None
+
+            # Most improved: biggest gain in class average vs previous exam
+            most_improved = None
+            for key, entry in current_classes.items():
+                before = previous_classes.get(key)
+                if not before or entry["average_percentage"] is None or before["average_percentage"] is None:
+                    continue
+                gain = Decimal(str(entry["average_percentage"])) - Decimal(str(before["average_percentage"]))
+                if most_improved is None or gain > most_improved[1]:
+                    most_improved = (entry, gain)
+
+            summary = {
+                "overall_pass_rate": {
+                    "value": current["pass_rate"],
+                    "students": current["students"],
+                    "passed": current["passed"],
+                    "change_vs_previous": change(
+                        current["pass_rate"],
+                        previous_summary["pass_rate"] if previous_summary else None,
+                    ),
+                    "previous_examination": previous.name if previous else None,
+                },
+                "school_average": {
+                    "value": current["school_average"],
+                    "out_of": 100,
+                    "change_vs_previous": change(
+                        current["school_average"],
+                        previous_summary["school_average"] if previous_summary else None,
+                    ),
+                },
+                "top_performing_class": (
+                    {
+                        "label": top_class["label"],
+                        "grade_id": top_class["grade_id"],
+                        "section_id": top_class["section_id"],
+                        "average_percentage": top_class["average_percentage"],
+                    }
+                    if top_class else None
+                ),
+                "most_improved_class": (
+                    {
+                        "label": most_improved[0]["label"],
+                        "grade_id": most_improved[0]["grade_id"],
+                        "section_id": most_improved[0]["section_id"],
+                        "gain": _round(most_improved[1]),
+                        "average_percentage": most_improved[0]["average_percentage"],
+                    }
+                    if most_improved and most_improved[1] > 0 else None
+                ),
+            }
+
+            # ------------------------------------------------------------
+            # Class-wise table (best first)
+            # ------------------------------------------------------------
+            class_performance = [
+                {
+                    "label": entry["label"],
+                    "grade_id": entry["grade_id"],
+                    "grade_name": entry["grade_name"],
+                    "section_id": entry["section_id"],
+                    "section_name": entry["section_name"],
+                    "students": entry["students"],
+                    "average_percentage": entry["average_percentage"],
+                    "pass_rate": entry["pass_rate"],
+                    "status": entry["status"],
+                }
+                for entry in ranked_classes
+            ]
+
+            # ------------------------------------------------------------
+            # Term-wise trend: average % of every exam in the year
+            # ------------------------------------------------------------
+            exam_averages = {
+                row["examination_id"]: row["average"]
+                for row in (
+                    year_results
+                    .values("examination_id")
+                    .annotate(average=Avg("percentage"))
+                )
+            }
+
+            term_trend = [
+                {
+                    "examination_id": str(exam.id),
+                    "name": exam.name,
+                    "start_date": exam.start_date,
+                    "average_percentage": _round(exam_averages.get(exam.id)),
+                    "is_selected": exam.id == selected.id,
+                }
+                for exam in exams
+            ]
+
+            first_avg = term_trend[0]["average_percentage"]
+            selected_avg = term_trend[selected_index]["average_percentage"]
+            trend_change = (
+                change(selected_avg, first_avg)
+                if selected_index > 0 else None
+            )
+
+            # ------------------------------------------------------------
+            # Subject-wise table
+            # ------------------------------------------------------------
+            subject_rows = (
+                exam_results
+                .values(
+                    "examination_schedule__subject_id",
+                    "examination_schedule__subject__name",
+                )
+                .annotate(
+                    average=Avg("percentage"),
+                    highest_marks=Max("marks_obtained"),
+                    lowest_marks=Min("marks_obtained"),
+                    highest_percentage=Max("percentage"),
+                    lowest_percentage=Min("percentage"),
+                    total=Count("id"),
+                    passed=Count(
+                        "id",
+                        filter=Q(marks_obtained__gte=F("examination_schedule__passing_marks")),
+                    ),
+                )
+                .order_by("examination_schedule__subject__name")
+            )
+
+            subject_performance = [
+                {
+                    "subject_id": str(row["examination_schedule__subject_id"]),
+                    "subject_name": row["examination_schedule__subject__name"],
+                    "average_percentage": _round(row["average"]),
+                    "highest_score": _round(row["highest_marks"], 2),
+                    "lowest_score": _round(row["lowest_marks"], 2),
+                    "highest_percentage": _round(row["highest_percentage"]),
+                    "lowest_percentage": _round(row["lowest_percentage"]),
+                    "students": row["total"],
+                    "pass_rate": (
+                        _round(Decimal(row["passed"]) * 100 / row["total"])
+                        if row["total"] else None
+                    ),
+                    "status": performance_status(row["average"]),
+                }
+                for row in subject_rows
+            ]
+
+            data = {
+                "filters": filter_options,
+                "selected_examination": {
+                    "id": str(selected.id),
+                    "name": selected.name,
+                    "status": selected.status,
+                    "start_date": selected.start_date,
+                    "end_date": selected.end_date,
+                },
+                "include_draft": include_draft,
+                "summary": summary,
+                "class_performance": class_performance,
+                "term_trend": term_trend,
+                "term_trend_change": trend_change,   # selected exam avg - first exam avg
+                "subject_performance": subject_performance,
+                "status_bands": [
+                    {"code": code, "label": label, "min_percentage": float(minimum)}
+                    for minimum, code, label in STATUS_BANDS
+                ],
+            }
+
+        except Exception:
+            application_logger.exception(
+                "exam_results_analytics_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch results analytics."
+            )
+
+        application_logger.info(
+            "exam_results_analytics_fetched",
+            school_id=str(school.id),
+            examination_id=str(selected.id),
+            students=current["students"],
+            classes=len(class_performance),
+            subjects=len(subject_performance),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Results analytics fetched successfully.",
+        )
+
