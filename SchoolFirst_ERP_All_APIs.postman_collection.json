@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "c7b0d506-5b39-4e60-bada-3043e0d69c10",
+    "_postman_id": "2656065a-0980-4914-a263-6666141d42c9",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9446,6 +9446,107 @@
               ]
             },
             "description": "View: StaffDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: staff.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Transport Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/transport",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "transport"
+              ],
+              "query": [
+                {
+                  "key": "trips_limit",
+                  "value": "1",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: TransportDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: transport.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Student Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/student",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "student"
+              ]
+            },
+            "description": "View: StudentDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: student.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "School Management Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/school/management/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "school",
+                "management",
+                "dashboard"
+              ]
+            },
+            "description": "View: SchoolManagementDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: school.dashboard\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]

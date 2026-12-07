@@ -7,13 +7,13 @@ from django.db.models.functions import Coalesce, TruncMonth
 from apps.activities.models import Activities
 from apps.attendance.models import Leave, StudentAttendance, LeaveDay, StaffAttendance
 from apps.bulletin.models import Bulletin
-from apps.calendar.models import CalendarEvent
+from apps.calendar.models import CalendarEvent, AcademicCalendarHoliday
 from apps.core.models import UserRoles, Permissions
 from apps.edutainment.models import Feed
 from apps.examination.models import Examination
 from apps.fee.models import StudentFee, StudentFeePayment
 from apps.ptm.models import ParentTeacherMeeting
-from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner
+from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner, StaffDocument, Grade, SchoolDocument
 
 import uuid
 from datetime import datetime, time, timedelta
@@ -26,6 +26,7 @@ from rest_framework.views import APIView
 
 from apps.homework.models import Homework, HomeworkSubmission
 from apps.timetable.models import TimetableEntry, Timetable
+from apps.transport.models import Trip, RouteStop, TripStopStatus, Vehicle, Route, StudentTransport, VehicleAssignment
 from shared.helpers import get_user_permissions
 from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse
@@ -2241,4 +2242,655 @@ class StaffDashboardAPIView(APIView):
         return CustomResponse.successResponse(
             data=data,
             description="Staff dashboard fetched successfully.",
+        )
+
+HIGH_DENSITY_UTILIZATION = 90          # % of seats filled
+DELAY_TOLERANCE_MINUTES = 5            # up to 5 min late = on schedule
+LICENSE_EXPIRY_WARNING_DAYS = 30
+LIVE_TRIPS_DEFAULT_LIMIT = 10
+
+
+def active_assignments(school, today, branch_id=None):
+    queryset = VehicleAssignment.objects.filter(
+        school=school,
+        status=VehicleAssignment.Status.ACTIVE,
+        effective_from__lte=today,
+    ).filter(Q(effective_to__isnull=True) | Q(effective_to__gte=today))
+
+    if branch_id:
+        queryset = queryset.filter(branch_id=branch_id)
+
+    return queryset
+
+
+def build_transport_cards(school, today, academic_year, branch_id):
+    assignments = active_assignments(school, today, branch_id).select_related("vehicle", "route")
+
+    # ---------------- Students per assignment ----------------
+    students = StudentTransport.objects.filter(
+        school=school,
+        status=StudentTransport.Status.ACTIVE,
+        vehicle_assignment__in=assignments,
+    )
+    if academic_year:
+        students = students.filter(academic_year=academic_year)
+
+    students_by_assignment = {
+        row["vehicle_assignment_id"]: row["count"]
+        for row in students.values("vehicle_assignment_id").annotate(count=Count("id")).order_by()
+    }
+
+    # ---------------- Routes ----------------
+    routes = Route.objects.filter(school=school, status=Route.Status.ACTIVE)
+    if branch_id:
+        routes = routes.filter(branch_id=branch_id)
+
+    route_load = {}       # route_id -> {"students", "seats"}
+    seats_total = 0
+    vehicle_ids_in_service = set()
+
+    for assignment in assignments:
+        capacity = assignment.vehicle.capacity or 0
+        load = route_load.setdefault(assignment.route_id, {"students": 0, "seats": 0})
+        load["students"] += students_by_assignment.get(assignment.id, 0)
+
+        # count each vehicle's seats once even if it runs two shifts
+        if assignment.vehicle_id not in vehicle_ids_in_service:
+            seats_total += capacity
+            vehicle_ids_in_service.add(assignment.vehicle_id)
+        load["seats"] += capacity
+
+    high_density_routes = sum(
+        1 for load in route_load.values()
+        if load["seats"] and percent(load["students"], load["seats"]) >= HIGH_DENSITY_UTILIZATION
+    )
+
+    # ---------------- Vehicles ----------------
+    vehicles = Vehicle.objects.filter(school=school)
+    if branch_id:
+        vehicles = vehicles.filter(branch_id=branch_id)
+
+    vehicle_counts = {
+        row["status"]: row["count"]
+        for row in vehicles.values("status").annotate(count=Count("id")).order_by()
+    }
+    total_vehicles = sum(vehicle_counts.values())
+
+    on_trip_now = (
+        Trip.objects
+        .filter(school=school, trip_date=today, status=Trip.Status.STARTED)
+        .filter(**({"branch_id": branch_id} if branch_id else {}))
+        .values("vehicle_assignment__vehicle_id")
+        .distinct()
+        .count()
+    )
+
+    # ---------------- Drivers + licenses ----------------
+    drivers = Staff.objects.filter(
+        school=school,
+        status=Staff.Status.ACTIVE,
+        staff_type=Staff.StaffType.DRIVER,
+    )
+    if branch_id:
+        drivers = drivers.filter(branch_id=branch_id)
+
+    driver_ids = list(drivers.values_list("id", flat=True))
+
+    licenses = StaffDocument.objects.filter(
+        staff_id__in=driver_ids,
+        document_type=StaffDocument.DocumentType.DRIVING_LICENSE,
+    )
+
+    valid_license = set(
+        licenses.filter(is_verified=True)
+        .filter(Q(expiry_date__isnull=True) | Q(expiry_date__gte=today))
+        .values_list("staff_id", flat=True)
+    )
+    expiring_soon = set(
+        licenses.filter(
+            is_verified=True,
+            expiry_date__gte=today,
+            expiry_date__lte=today + timedelta(days=LICENSE_EXPIRY_WARNING_DAYS),
+        ).values_list("staff_id", flat=True)
+    )
+    expired = set(
+        licenses.filter(expiry_date__lt=today).values_list("staff_id", flat=True)
+    ) - valid_license
+    with_license = set(licenses.values_list("staff_id", flat=True))
+
+    assigned_drivers = set(
+        active_assignments(school, today, branch_id).values_list("driver_id", flat=True)
+    )
+
+    transported = sum(students_by_assignment.values())
+
+    return {
+        "routes": {
+            "active": routes.count(),
+            "high_density": high_density_routes,
+            "high_density_threshold": HIGH_DENSITY_UTILIZATION,
+        },
+        "vehicles": {
+            "active": vehicle_counts.get(Vehicle.Status.ACTIVE, 0),
+            "total": total_vehicles,
+            "in_maintenance": vehicle_counts.get(Vehicle.Status.MAINTENANCE, 0),
+            "out_of_service": vehicle_counts.get(Vehicle.Status.OUT_OF_SERVICE, 0),
+            "on_trip_now": on_trip_now,
+        },
+        "drivers": {
+            "total": len(driver_ids),
+            "assigned": len(assigned_drivers & set(driver_ids)),
+            "licenses_verified": len(valid_license),
+            "licenses_missing": len(set(driver_ids) - with_license),
+            "licenses_expired": len(expired),
+            "licenses_expiring_soon": len(expiring_soon),
+            "all_licenses_verified": bool(driver_ids) and len(valid_license) == len(driver_ids),
+        },
+        "students": {
+            "transported": transported,
+            "seats": seats_total,
+            "utilization": percent(transported, seats_total),
+        },
+    }
+
+
+def _local_time(value):
+    return value.astimezone(SCHOOL_TIME_ZONE) if value else None
+
+
+def build_live_trips(school, today, branch_id, limit):
+    trips = (
+        Trip.objects
+        .filter(school=school, trip_date=today)
+        .exclude(status=Trip.Status.CANCELLED)
+        .select_related(
+            "vehicle_assignment__route",
+            "vehicle_assignment__vehicle",
+            "vehicle_assignment__driver",
+            "vehicle_assignment__attendant",
+        )
+        .order_by("scheduled_start_time")
+    )
+    if branch_id:
+        trips = trips.filter(branch_id=branch_id)
+
+    # Live first, then upcoming, then completed
+    order = {Trip.Status.STARTED: 0, Trip.Status.SCHEDULED: 1, Trip.Status.COMPLETED: 2}
+    trips = sorted(trips, key=lambda t: (order.get(t.status, 3), t.scheduled_start_time))[:limit]
+
+    if not trips:
+        return []
+
+    trip_ids = [trip.id for trip in trips]
+    route_ids = {trip.vehicle_assignment.route_id for trip in trips}
+
+    # Last reached stop per trip
+    last_reached = {}
+    for status_row in (
+        TripStopStatus.objects
+        .filter(trip_id__in=trip_ids, status=TripStopStatus.Status.REACHED)
+        .select_related("stop")
+        .order_by("trip_id", "reached_time")
+    ):
+        last_reached[status_row.trip_id] = status_row
+
+    # Scheduled time per (route, stop), and last stop per route
+    route_stops = {}
+    last_stop = {}
+    for rs in RouteStop.objects.filter(route_id__in=route_ids).select_related("stop").order_by("route_id", "stop_order"):
+        route_stops[(rs.route_id, rs.stop_id)] = rs
+        last_stop[rs.route_id] = rs
+
+    rows = []
+
+    for trip in trips:
+        assignment = trip.vehicle_assignment
+        route = assignment.route
+        is_morning = trip.shift == Trip.Shift.MORNING
+        reached = last_reached.get(trip.id)
+
+        # ---- delay at the last reached stop ----
+        delay_minutes = None
+        if reached and reached.reached_time:
+            rs = route_stops.get((route.id, reached.stop_id))
+            planned = (rs.pickup_time if is_morning else rs.drop_time) if rs else None
+            if planned:
+                actual = _local_time(reached.reached_time)
+                planned_dt = datetime.combine(today, planned, tzinfo=SCHOOL_TIME_ZONE)
+                delay_minutes = max(int((actual - planned_dt).total_seconds() // 60), 0)
+
+        # ---- ETA at destination ----
+        final = last_stop.get(route.id)
+        planned_end = (
+            (final.pickup_time if is_morning else final.drop_time) if final else None
+        ) or trip.scheduled_end_time
+
+        eta = None
+        if trip.status == Trip.Status.COMPLETED and trip.actual_end_time:
+            eta = _local_time(trip.actual_end_time).time()
+        elif planned_end:
+            eta_dt = datetime.combine(today, planned_end) + timedelta(minutes=delay_minutes or 0)
+            eta = eta_dt.time()
+
+        # ---- status chip ----
+        if trip.status == Trip.Status.COMPLETED:
+            live_status = {"code": "COMPLETED", "label": "Completed"}
+        elif trip.status == Trip.Status.SCHEDULED:
+            live_status = {"code": "SCHEDULED", "label": "Scheduled"}
+        elif delay_minutes and delay_minutes > DELAY_TOLERANCE_MINUTES:
+            live_status = {"code": "DELAYED", "label": f"Delayed ({delay_minutes}m)"}
+        else:
+            live_status = {"code": "ON_SCHEDULE", "label": "On Schedule"}
+
+        driver = assignment.driver
+        attendant = assignment.attendant
+
+        rows.append({
+            "trip_id": str(trip.id),
+            "shift": trip.shift,
+            "route": {"id": str(route.id), "name": route.route_name, "code": route.route_code},
+            "vehicle": {
+                "id": str(assignment.vehicle_id),
+                "vehicle_number": assignment.vehicle.vehicle_number,
+                "registration_number": assignment.vehicle.registration_number,
+            },
+            "driver": {"id": str(driver.id), "name": driver.name, "mobile": driver.mobile} if driver else None,
+            "attendant": {"id": str(attendant.id), "name": attendant.name, "mobile": attendant.mobile} if attendant else None,
+            "current_stop": (
+                {
+                    "id": str(reached.stop_id),
+                    "name": reached.stop.stop_name,
+                    "reached_at": _local_time(reached.reached_time),
+                }
+                if reached else None
+            ),
+            "scheduled_start_time": trip.scheduled_start_time,
+            "eta_destination": eta.strftime("%H:%M") if eta else None,
+            "delay_minutes": delay_minutes,
+            "trip_status": trip.status,
+            "status": live_status,
+        })
+
+    return rows
+
+
+class TransportDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "transport.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        try:
+            limit = int(request.query_params.get("trips_limit", LIVE_TRIPS_DEFAULT_LIMIT))
+        except (TypeError, ValueError):
+            return CustomResponse.errorResponse(description="trips_limit must be a number.")
+        limit = max(1, min(limit, 50))
+
+        now = get_school_now()
+        today = now.date()
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            data = {
+                "date": today,
+                "time": now.strftime("%H:%M"),
+                "branch_id": str(branch_id) if branch_id else None,
+                "cards": build_transport_cards(school, today, academic_year, branch_id),
+                "live_trips": build_live_trips(school, today, branch_id, limit),
+            }
+
+        except Exception:
+            application_logger.exception(
+                "transport_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch transport dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "transport_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            live_trips=len(data["live_trips"]),
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Transport dashboard fetched successfully.",
+        )
+
+
+STUDENT_TREND_WEEKS = 8
+
+
+def week_ends(today, weeks):
+    """End date of each of the last N weeks, oldest first (last = today)."""
+    return [today - timedelta(days=7 * back) for back in range(weeks - 1, -1, -1)]
+
+
+class StudentDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "student.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        today = get_school_now().date()
+        this_month = month_start(today)
+        last_month = month_start(today, 1)
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            students = Student.objects.filter(school=school, status=Student.Status.ACTIVE)
+            if academic_year:
+                students = students.filter(academic_year=academic_year)
+            if branch_id:
+                students = students.filter(branch_id=branch_id)
+
+            total = students.count()
+
+            # New admissions = admission_date in the period
+            admitted_this_month = students.filter(admission_date__gte=this_month).count()
+            admitted_last_month = students.filter(
+                admission_date__gte=last_month,
+                admission_date__lt=this_month,
+            ).count()
+
+            ends = week_ends(today, STUDENT_TREND_WEEKS)
+
+            # Sparkline 1: students on roll at the end of each week
+            total_trend = [
+                students.filter(admission_date__lte=end).count() for end in ends
+            ]
+
+            # Sparkline 2: admissions per week
+            admission_trend = [
+                students.filter(
+                    admission_date__gt=end - timedelta(days=7),
+                    admission_date__lte=end,
+                ).count()
+                for end in ends
+            ]
+
+            by_enrollment_type = {
+                row["enrollment_type"]: row["count"]
+                for row in students.values("enrollment_type").annotate(count=Count("id")).order_by()
+            }
+
+            by_gender = {
+                row["gender"]: row["count"]
+                for row in students.values("gender").annotate(count=Count("id")).order_by()
+            }
+
+            grades = Grade.objects.filter(school=school, status=Grade.Status.ACTIVE)
+            if academic_year:
+                grades = grades.filter(academic_year=academic_year)
+            if branch_id:
+                grades = grades.filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+
+            sections = Section.objects.filter(grade__in=grades, status=Section.Status.ACTIVE)
+
+            sections_without_teacher = sections.filter(class_teacher__isnull=True).count()
+
+            data = {
+                "date": today,
+                "branch_id": str(branch_id) if branch_id else None,
+                "academic_year": (
+                    {"id": str(academic_year.id), "name": academic_year.name}
+                    if academic_year else None
+                ),
+                "total_students": {                       # card 1
+                    "count": total,
+                    "added_this_month": admitted_this_month,   # "+12 this month"
+                    "trend": total_trend,
+                },
+                "admissions": {                           # card 2
+                    # No admission-application model yet, so there is no
+                    # "pending" state: this is NEW admissions this month.
+                    "pending": None,
+                    "this_month": admitted_this_month,
+                    "last_month": admitted_last_month,
+                    "by_enrollment_type": {
+                        "NEW": by_enrollment_type.get(Student.EnrollmentType.NEW, 0),
+                        "TRANSFER": by_enrollment_type.get(Student.EnrollmentType.TRANSFER, 0),
+                        "RE_ADMISSION": by_enrollment_type.get(Student.EnrollmentType.RE_ADMISSION, 0),
+                    },
+                    "trend": admission_trend,
+                },
+                "gender": {
+                    "MALE": by_gender.get(Student.Gender.MALE, 0),
+                    "FEMALE": by_gender.get(Student.Gender.FEMALE, 0),
+                    "OTHER": by_gender.get(Student.Gender.OTHER, 0),
+                },
+                "classes": {
+                    "grades": grades.count(),
+                    "sections": sections.count(),
+                    "sections_without_class_teacher": sections_without_teacher,
+                },
+                "trend_week_ends": ends,
+            }
+
+        except Exception:
+            application_logger.exception(
+                "student_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch student dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "student_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            total_students=total,
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Student dashboard fetched successfully.",
+        )
+
+
+
+SCHOOL_ADMIN_ROLES = ["SCHOOL_ADMIN", "PRINCIPAL", "ADMIN"]
+
+UPCOMING_HOLIDAY_DAYS = 30
+
+# Fields checked for "profile completeness" on the School Profile card
+SCHOOL_PROFILE_FIELDS = [
+    "logo", "email", "phone_number", "address", "city", "state",
+    "pincode", "website", "principal_name", "established_year",
+    "primary_color",
+]
+
+
+def school_profile_status(school):
+    missing = [
+        field for field in SCHOOL_PROFILE_FIELDS
+        if getattr(school, field) in (None, "")
+    ]
+    done = len(SCHOOL_PROFILE_FIELDS) - len(missing)
+
+    return {
+        "completeness": round(done * 100 / len(SCHOOL_PROFILE_FIELDS)),
+        "missing_fields": missing,
+        "email_verified": school.is_email_verified,
+        "phone_verified": school.is_phone_verified,
+    }
+
+
+class SchoolManagementDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "school.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        now = get_school_now()
+        today = now.date()
+        this_month_start = local_start(month_start(today))
+        ends = week_ends(today, STUDENT_TREND_WEEKS)
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            # ---------------- Policies (school documents) ----------------
+            policies = SchoolDocument.objects.filter(school=school).exclude(
+                status=SchoolDocument.Status.INACTIVE,
+            )
+            if branch_id:
+                policies = policies.filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+
+            policy_counts = {
+                row["status"]: row["count"]
+                for row in policies.values("status").annotate(count=Count("id")).order_by()
+            }
+
+            policies_trend = [
+                policies.filter(created_at__lt=local_start(end + timedelta(days=1))).count()
+                for end in ends
+            ]
+
+            # ---------------- Admins ----------------
+            admin_roles = (
+                UserRoles.objects
+                .filter(
+                    school=school,
+                    role__role_name__in=SCHOOL_ADMIN_ROLES,
+                    user__is_active=True,
+                )
+            )
+
+            admins_by_role = {
+                row["role__role_name"]: row["count"]
+                for row in (
+                    admin_roles.values("role__role_name")
+                    .annotate(count=Count("user_id", distinct=True))
+                    .order_by()
+                )
+            }
+
+            admins_trend = [
+                admin_roles.filter(created_at__lt=local_start(end + timedelta(days=1)))
+                .values("user_id").distinct().count()
+                for end in ends
+            ]
+
+            # ---------------- Calendar ----------------
+            holidays = AcademicCalendarHoliday.objects.filter(
+                calendar__school=school,
+                date__gte=today,
+                date__lte=today + timedelta(days=UPCOMING_HOLIDAY_DAYS),
+            )
+            if academic_year:
+                holidays = holidays.filter(calendar__academic_year=academic_year)
+
+            next_holiday = holidays.order_by("date").first()
+
+            # ---------------- Banners ----------------
+            banners = SchoolBanner.objects.filter(school=school, is_active=True)
+            if branch_id:
+                banners = banners.filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+
+            data = {
+                "date": today,
+                "branch_id": str(branch_id) if branch_id else None,
+
+                "total_policies": {                      # card 1
+                    "count": policies.count(),
+                    "active": policy_counts.get(SchoolDocument.Status.ACTIVE, 0),
+                    "draft": policy_counts.get(SchoolDocument.Status.DRAFT, 0),
+                    "added_this_month": policies.filter(created_at__gte=this_month_start).count(),
+                    "trend": policies_trend,
+                },
+
+                "active_admins": {                       # card 2
+                    "count": admin_roles.values("user_id").distinct().count(),
+                    "added_this_month": (
+                        admin_roles.filter(created_at__gte=this_month_start)
+                        .values("user_id").distinct().count()
+                    ),
+                    "by_role": [
+                        {"role": role, "count": admins_by_role.get(role, 0)}
+                        for role in SCHOOL_ADMIN_ROLES
+                    ],
+                    "trend": admins_trend,
+                },
+
+                # Small status lines for the module cards (optional in UI)
+                "school_profile": school_profile_status(school),
+                "calendar": {
+                    "upcoming_holidays": holidays.count(),
+                    "window_days": UPCOMING_HOLIDAY_DAYS,
+                    "next_holiday": (
+                        {"date": next_holiday.date, "title": next_holiday.title}
+                        if next_holiday else None
+                    ),
+                },
+                "banners": {
+                    "active": banners.count(),
+                },
+
+                "trend_week_ends": ends,
+            }
+
+        except Exception:
+            application_logger.exception(
+                "school_management_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch school management dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "school_management_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="School management dashboard fetched successfully.",
         )
