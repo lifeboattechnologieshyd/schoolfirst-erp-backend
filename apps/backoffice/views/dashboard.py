@@ -1487,9 +1487,9 @@ class PrincipalDashboardAPIView(APIView):
                 "school_today": build_school_today(school, academic_year, today),
                 "leave_requests": build_leave_requests(school, today),
                 # No maintenance / ticket model in the project yet.
-                "maintenance": None,
-                "quick_actions": access["quick_actions"],
-                "modules": access["modules"],
+                # "maintenance": None,
+                # "quick_actions": access["quick_actions"],
+                # "modules": access["modules"],
             }
 
         except Exception:
