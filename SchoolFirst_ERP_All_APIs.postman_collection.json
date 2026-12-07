@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "726e344d-030e-4c7c-a6a8-615eda43d396",
+    "_postman_id": "3f6be8ef-3ef6-4f1d-a1b5-ef1c2e9698a8",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9344,6 +9344,210 @@
             },
             "description": "View: HomeworkDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: homework.view\nBody/query fields are read from the code; example values are placeholders."
           }
+        },
+        {
+          "name": "Principal Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/principal/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "principal",
+                "dashboard"
+              ]
+            },
+            "description": "View: PrincipalDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: dashboard.principal\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Exam Results Analytics [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/exam",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "exam"
+              ],
+              "query": [
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academicYearId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "grade_ids",
+                  "value": "{{gradeId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "examination_id",
+                  "value": "{{examinationId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "include_draft",
+                  "value": "Sample include draft",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: ExamResultsAnalyticsAPIView (apps.backoffice.views.dashboard)\nPermission: examination_result.analytics\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Staff Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/staff",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "staff"
+              ]
+            },
+            "description": "View: StaffDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: staff.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Transport Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/transport",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "transport"
+              ],
+              "query": [
+                {
+                  "key": "trips_limit",
+                  "value": "1",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: TransportDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: transport.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Student Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/student",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "student"
+              ]
+            },
+            "description": "View: StudentDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: student.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "School Management Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/school/management/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "school",
+                "management",
+                "dashboard"
+              ]
+            },
+            "description": "View: SchoolManagementDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: school.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
         }
       ]
     },
@@ -10266,7 +10470,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Sample name\",\n  \"examination_type_id\": \"{{examinationTypeId}}\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"branch_id\": \"{{branchId}}\",\n  \"start_date\": \"2026-11-26\",\n  \"end_date\": \"2026-11-26\",\n  \"result_date\": \"2026-11-26\",\n  \"reporting_date\": \"2026-11-26\",\n  \"description\": \"Sample description\",\n  \"status\": \"ACTIVE\",\n  \"instructions\": [],\n  \"grade_ids\": [\n    \"{{gradeId}}\"\n  ]\n}",
+              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"grades\": [],\n  \"name\": \"Sample name\",\n  \"examination_type_id\": \"{{examinationTypeId}}\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"status\": \"ACTIVE\",\n  \"description\": \"Sample description\",\n  \"instructions\": [],\n  \"grade_ids\": [\n    \"{{gradeId}}\"\n  ],\n  \"start_date\": \"2026-11-26\",\n  \"end_date\": \"2026-11-26\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -11224,7 +11428,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"is_optional\": false,\n  \"refund_type\": \"Sample refund type\",\n  \"note\": \"Sample note\",\n  \"name\": \"Sample name\"\n}",
+              "raw": "{\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"is_optional\": false,\n  \"is_transport\": false,\n  \"refund_type\": \"Sample refund type\",\n  \"note\": \"Sample note\",\n  \"name\": \"Sample name\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -11320,7 +11524,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Sample name\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"refund_type\": \"Sample refund type\",\n  \"is_optional\": false,\n  \"note\": \"Sample note\",\n  \"is_active\": false\n}",
+              "raw": "{\n  \"name\": \"Sample name\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"refund_type\": \"Sample refund type\",\n  \"is_optional\": false,\n  \"note\": \"Sample note\",\n  \"is_active\": false,\n  \"is_transport\": false\n}",
               "options": {
                 "raw": {
                   "language": "json"

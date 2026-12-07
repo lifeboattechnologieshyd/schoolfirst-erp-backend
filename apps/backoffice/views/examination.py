@@ -1,15 +1,17 @@
 import uuid
 
-from django.db import transaction
+from django.db import transaction, IntegrityError
 from django.db.models import Q, Max, Avg, F
 from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_time
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 from decimal import Decimal,InvalidOperation
 from openpyxl import load_workbook
 from apps.examination.models import ExaminationType, Examination, ExaminationGrade, ExaminationSchedule, \
-    ExaminationResult, GradeConfiguration, HallTicket, ReportCard
+    ExaminationResult, GradeConfiguration, HallTicket, ReportCard, ExaminationAttendance
 from apps.school.models.school import Branch, AcademicYear, Grade, Subject, SubjectGrade, Student
+from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
 from shared.utils.logger import application_logger
@@ -1172,23 +1174,346 @@ class ExaminationListAPIView(APIView):
 
 
 
-class ExaminationUpdateAPIView(APIView):
+class ScheduleError(Exception):
+    """Validation error inside the transaction -> rollback + 400."""
 
-    permission_classes = [
-        IsAuthenticated,
-        HasPermission,
+
+LOCKED_EXAM_STATUSES = ("COMPLETED", "CANCELLED")
+
+SCHEDULE_MARK_FIELDS = ("subject", "maximum_marks", "passing_marks")
+
+
+def _to_decimal(value, label):
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ScheduleError(f"{label} must be a number.")
+    if not number.is_finite():
+        raise ScheduleError(f"{label} must be a number.")
+    return number
+
+
+def clean_schedule(data, examination, grade, school, label):
+    """
+    Validate one schedule (same rules as exam create) and return a dict
+    of model fields. Dates/times are parsed, not compared as text.
+    """
+    subject_uuid = parse_uuid(data.get("subject_id"))
+    if subject_uuid is None:
+        raise ScheduleError(f"{label}: valid subject_id is required.")
+
+    subject = Subject.objects.filter(
+        id=subject_uuid, school=school, status=Subject.Status.ACTIVE,
+    ).first()
+    if subject is None:
+        raise ScheduleError(f"{label}: invalid subject.")
+
+    if not SubjectGrade.objects.filter(subject=subject, grade=grade).exists():
+        raise ScheduleError(
+            f"{label}: subject {subject.name} is not assigned to grade {grade.name}."
+        )
+
+    exam_date = parse_date(str(data.get("exam_date") or ""))
+    if exam_date is None:
+        raise ScheduleError(f"{label}: exam_date is required (YYYY-MM-DD).")
+
+    if not (examination.start_date <= exam_date <= examination.end_date):
+        raise ScheduleError(
+            f"{label}: exam date must be within the examination start and end dates."
+        )
+
+    start_time = parse_time(str(data.get("start_time") or ""))
+    end_time = parse_time(str(data.get("end_time") or ""))
+    if start_time is None or end_time is None:
+        raise ScheduleError(f"{label}: start_time and end_time are required (HH:MM).")
+    if start_time >= end_time:
+        raise ScheduleError(f"{label}: start time must be before end time.")
+
+    if data.get("maximum_marks") in (None, ""):
+        raise ScheduleError(f"{label}: maximum marks is required.")
+    if data.get("passing_marks") in (None, ""):
+        raise ScheduleError(f"{label}: passing marks is required.")
+
+    maximum_marks = _to_decimal(data.get("maximum_marks"), f"{label}: maximum marks")
+    passing_marks = _to_decimal(data.get("passing_marks"), f"{label}: passing marks")
+
+    if maximum_marks <= 0:
+        raise ScheduleError(f"{label}: maximum marks must be greater than 0.")
+    if passing_marks < 0:
+        raise ScheduleError(f"{label}: passing marks cannot be negative.")
+    if passing_marks > maximum_marks:
+        raise ScheduleError(f"{label}: passing marks cannot exceed maximum marks.")
+
+    percentages = {}
+    for field in ("internal_percentage", "external_percentage", "practical_percentage"):
+        value = _to_decimal(data.get(field, 0) or 0, f"{label}: {field}")
+        if value < 0 or value > 100:
+            raise ScheduleError(f"{label}: percentage must be between 0 and 100.")
+        percentages[field] = value
+
+    if sum(percentages.values()) != Decimal("100"):
+        raise ScheduleError(
+            f"{label}: internal, external and practical percentages must total 100%."
+        )
+
+    return {
+        "subject": subject,
+        "exam_date": exam_date,
+        "start_time": start_time,
+        "end_time": end_time,
+        "room_number": data.get("room_number"),
+        "maximum_marks": maximum_marks,
+        "passing_marks": passing_marks,
+        "instructions": data.get("instructions"),
+        **percentages,
+    }
+
+
+def check_overlaps(grade, cleaned_list):
+    """No two subjects of one grade may overlap on the same date."""
+    by_date = {}
+    for item in cleaned_list:
+        by_date.setdefault(item["exam_date"], []).append(item)
+
+    for items in by_date.values():
+        items.sort(key=lambda item: item["start_time"])
+        for previous, current in zip(items, items[1:]):
+            if current["start_time"] < previous["end_time"]:
+                raise ScheduleError(
+                    f"Grade {grade.name}: {previous['subject'].name} and "
+                    f"{current['subject'].name} overlap on {current['exam_date']}."
+                )
+
+
+def schedule_data(schedule):
+    return {
+        "id": str(schedule.id),
+        "subject_id": str(schedule.subject_id),
+        "subject_name": schedule.subject.name,
+        "exam_date": schedule.exam_date,
+        "start_time": schedule.start_time,
+        "end_time": schedule.end_time,
+        "room_number": schedule.room_number,
+        "maximum_marks": schedule.maximum_marks,
+        "passing_marks": schedule.passing_marks,
+        "internal_percentage": schedule.internal_percentage,
+        "external_percentage": schedule.external_percentage,
+        "practical_percentage": schedule.practical_percentage,
+        "instructions": schedule.instructions,
+    }
+
+
+def schedules_with_marks(schedule_ids):
+    """Schedule ids that already have marks or exam attendance."""
+    if not schedule_ids:
+        return set()
+
+    with_results = set(
+        ExaminationResult.all_objects
+        .filter(examination_schedule_id__in=schedule_ids)
+        .values_list("examination_schedule_id", flat=True)
+    )
+    with_attendance = set(
+        ExaminationAttendance.all_objects
+        .filter(examination_schedule_id__in=schedule_ids)
+        .values_list("examination_schedule_id", flat=True)
+    )
+    return with_results | with_attendance
+
+
+def sync_grades(examination, school, grades_data):
+    """
+    Make the exam's grades/schedules match grades_data.
+    Returns a summary of what changed.
+    """
+    if not isinstance(grades_data, list) or not grades_data:
+        raise ScheduleError("grades must be a non-empty list.")
+
+    summary = {"grades_added": 0, "grades_removed": 0,
+               "schedules_created": 0, "schedules_updated": 0, "schedules_removed": 0}
+
+    # ---------- validate grades ----------
+    wanted = {}          # grade_id -> grade item
+    for index, item in enumerate(grades_data, start=1):
+        if not isinstance(item, dict):
+            raise ScheduleError(f"Grade {index}: invalid data.")
+
+        grade_uuid = parse_uuid(item.get("grade_id"))
+        if grade_uuid is None:
+            raise ScheduleError(f"Grade {index}: valid grade_id is required.")
+        if grade_uuid in wanted:
+            raise ScheduleError(f"Grade {index}: the same grade is sent twice.")
+        wanted[grade_uuid] = item
+
+    grades = {
+        grade.id: grade
+        for grade in Grade.objects.filter(
+            id__in=wanted.keys(),
+            school=school,
+            academic_year=examination.academic_year,
+            status=Grade.Status.ACTIVE,
+        )
+    }
+    if len(grades) != len(wanted):
+        raise ScheduleError("One or more grades are invalid for this academic year.")
+
+    existing_schedules = list(
+        ExaminationSchedule.objects
+        .filter(examination=examination)
+        .select_related("subject", "grade")
+    )
+    protected = schedules_with_marks([s.id for s in existing_schedules])
+
+    # ---------- remove grades that are no longer wanted ----------
+    removed_grade_schedules = [s for s in existing_schedules if s.grade_id not in wanted]
+    blocked = [s for s in removed_grade_schedules if s.id in protected]
+    if blocked:
+        names = ", ".join(sorted({f"{s.grade.name} - {s.subject.name}" for s in blocked}))
+        raise ScheduleError(
+            f"Cannot remove grades that already have marks or attendance: {names}."
+        )
+
+    if removed_grade_schedules:
+        ExaminationSchedule.objects.filter(
+            id__in=[s.id for s in removed_grade_schedules]
+        ).delete()
+        summary["schedules_removed"] += len(removed_grade_schedules)
+
+    summary["grades_removed"] = (
+        ExaminationGrade.objects
+        .filter(examination=examination)
+        .exclude(grade_id__in=wanted.keys())
+        .delete()[0]
+    )
+
+    existing_grade_ids = set(
+        ExaminationGrade.objects.filter(examination=examination).values_list("grade_id", flat=True)
+    )
+    new_grade_links = [
+        ExaminationGrade(examination=examination, grade=grades[grade_id])
+        for grade_id in wanted
+        if grade_id not in existing_grade_ids
     ]
+    ExaminationGrade.objects.bulk_create(new_grade_links)
+    summary["grades_added"] = len(new_grade_links)
 
+    # ---------- schedules per grade ----------
+    for grade_id, item in wanted.items():
+        grade = grades[grade_id]
+        current = {s.id: s for s in existing_schedules if s.grade_id == grade_id}
+
+        if "schedules" not in item:
+            # keep schedules as they are, but they must still fit the dates
+            for schedule in current.values():
+                if not (examination.start_date <= schedule.exam_date <= examination.end_date):
+                    raise ScheduleError(
+                        f"Grade {grade.name}: {schedule.subject.name} on "
+                        f"{schedule.exam_date} is outside the new exam dates. "
+                        "Send this grade's schedules to move it."
+                    )
+            continue
+
+        schedules_data = item.get("schedules")
+        if not isinstance(schedules_data, list) or not schedules_data:
+            raise ScheduleError(f"Grade {grade.name}: at least one subject schedule is required.")
+
+        planned = []        # (existing schedule or None, cleaned fields)
+        kept_ids = set()
+
+        for position, raw in enumerate(schedules_data, start=1):
+            if not isinstance(raw, dict):
+                raise ScheduleError(f"Grade {grade.name}, schedule {position}: invalid data.")
+
+            label = f"Grade {grade.name}, schedule {position}"
+            schedule = None
+
+            if raw.get("id"):
+                schedule_uuid = parse_uuid(raw.get("id"))
+                schedule = current.get(schedule_uuid)
+                if schedule is None:
+                    raise ScheduleError(f"{label}: schedule id not found in this grade.")
+                if schedule.id in kept_ids:
+                    raise ScheduleError(f"{label}: the same schedule id is sent twice.")
+                kept_ids.add(schedule.id)
+
+            cleaned = clean_schedule(raw, examination, grade, school, label)
+
+            if schedule and schedule.id in protected:
+                for field in SCHEDULE_MARK_FIELDS:
+                    if getattr(schedule, field) != cleaned[field]:
+                        raise ScheduleError(
+                            f"{label}: {schedule.subject.name} already has marks, so "
+                            "subject, maximum marks and passing marks can't be changed."
+                        )
+
+            planned.append((schedule, cleaned))
+
+        subject_ids = [cleaned["subject"].id for _, cleaned in planned]
+        if len(subject_ids) != len(set(subject_ids)):
+            raise ScheduleError(f"Grade {grade.name}: the same subject is scheduled twice.")
+
+        check_overlaps(grade, [cleaned for _, cleaned in planned])
+
+        # remove schedules not in the list
+        to_remove = [s for sid, s in current.items() if sid not in kept_ids]
+        blocked = [s for s in to_remove if s.id in protected]
+        if blocked:
+            raise ScheduleError(
+                f"Grade {grade.name}: can't remove "
+                f"{', '.join(s.subject.name for s in blocked)} - marks or attendance exist."
+            )
+        if to_remove:
+            ExaminationSchedule.objects.filter(id__in=[s.id for s in to_remove]).delete()
+            summary["schedules_removed"] += len(to_remove)
+
+        # update existing first, then create new (avoids subject clashes)
+        for schedule, cleaned in planned:
+            if schedule is None:
+                continue
+            for field, value in cleaned.items():
+                setattr(schedule, field, value)
+            schedule.save()
+            summary["schedules_updated"] += 1
+
+        for schedule, cleaned in planned:
+            if schedule is not None:
+                continue
+
+            # A soft-deleted row would still block the unique
+            # (examination, grade, subject) constraint: reuse it.
+            old = ExaminationSchedule.all_objects.filter(
+                examination=examination, grade=grade,
+                subject=cleaned["subject"], is_deleted=True,
+            ).first()
+
+            if old:
+                for field, value in cleaned.items():
+                    setattr(old, field, value)
+                old.is_deleted = False
+                old.deleted_at = None
+                old.deleted_by = None
+                old.save()
+            else:
+                ExaminationSchedule.objects.create(
+                    examination=examination, grade=grade, **cleaned,
+                )
+            summary["schedules_created"] += 1
+
+    return summary
+
+
+class ExaminationUpdateAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "examination.update"
 
     def put(self, request, examination_id):
-
         school = request.school
+        data = request.data
 
         if not school:
-            return CustomResponse.errorResponse(
-                description="School is required."
-            )
+            return CustomResponse.errorResponse(description="School is required.")
+
+        summary = None
 
         try:
             with transaction.atomic():
@@ -1196,237 +1521,236 @@ class ExaminationUpdateAPIView(APIView):
                 examination = (
                     Examination.objects
                     .select_for_update()
-                    .filter(
-                        id=examination_id,
-                        school=school,
-                    )
+                    .filter(id=examination_id, school=school)
                     .first()
                 )
 
                 if not examination:
-                    return CustomResponse.errorResponse(
-                        description="Examination not found."
-                    )
+                    return CustomResponse.errorResponse(description="Examination not found.")
 
-                name = request.data.get("name")
-                examination_type_id = request.data.get(
-                    "examination_type_id"
-                )
-                academic_year_id = request.data.get(
-                    "academic_year_id"
-                )
-                branch_id = request.data.get("branch_id")
-                start_date = request.data.get("start_date")
-                end_date = request.data.get("end_date")
-                result_date = request.data.get("result_date")
-                reporting_date = request.data.get("reporting_date")
-                description = request.data.get("description")
-                status = request.data.get("status")
-                instructions = request.data.get("instructions")
-
-                # --------------------------------
-                # Name
-                # --------------------------------
-
-                if name is not None:
-
-                    name = name.strip()
-
+                # ---------------- Name ----------------
+                if data.get("name") is not None:
+                    name = str(data.get("name")).strip()
                     if not name:
                         return CustomResponse.errorResponse(
                             description="Examination name is required."
                         )
-
                     examination.name = name
 
-                # --------------------------------
-                # Examination Type
-                # --------------------------------
-
-                if examination_type_id is not None:
-
-                    examination_type = (
-                        ExaminationType.objects
-                        .filter(
-                            id=examination_type_id,
-                            school=school,
-                        )
-                        .first()
-                    )
-
+                # ---------------- Type ----------------
+                if data.get("examination_type_id") is not None:
+                    examination_type = ExaminationType.objects.filter(
+                        id=parse_uuid(data.get("examination_type_id")),
+                        school=school,
+                    ).first()
                     if not examination_type:
-                        return CustomResponse.errorResponse(
-                            description="Invalid examination type."
-                        )
-
+                        return CustomResponse.errorResponse(description="Invalid examination type.")
                     examination.examination_type = examination_type
 
-                # --------------------------------
-                # Academic Year
-                # --------------------------------
-
-                if academic_year_id is not None:
-
-                    academic_year = (
-                        AcademicYear.objects
-                        .filter(
-                            id=academic_year_id,
-                            school=school,
-                        )
-                        .first()
-                    )
-
+                # ---------------- Academic year ----------------
+                if data.get("academic_year_id") is not None:
+                    academic_year = AcademicYear.objects.filter(
+                        id=parse_uuid(data.get("academic_year_id")),
+                        school=school,
+                    ).first()
                     if not academic_year:
-                        return CustomResponse.errorResponse(
-                            description="Invalid academic year."
-                        )
+                        return CustomResponse.errorResponse(description="Invalid academic year.")
 
+                    if (
+                        academic_year.id != examination.academic_year_id
+                        and ExaminationSchedule.objects.filter(examination=examination).exists()
+                        and "grades" not in data
+                    ):
+                        return CustomResponse.errorResponse(
+                            description=(
+                                "Changing the academic year needs the grades of that "
+                                "year: send grades with the new year."
+                            )
+                        )
                     examination.academic_year = academic_year
 
-                # --------------------------------
-                # Branch
-                # --------------------------------
-
-                if branch_id is not None:
-
+                # ---------------- Branch ----------------
+                if "branch_id" in data:
+                    branch_id = data.get("branch_id")
                     if branch_id:
-
-                        branch = (
-                            Branch.objects
-                            .filter(
-                                id=branch_id,
-                                school=school,
-                            )
-                            .first()
-                        )
-
+                        branch = Branch.objects.filter(
+                            id=parse_uuid(branch_id), school=school,
+                        ).first()
                         if not branch:
-                            return CustomResponse.errorResponse(
-                                description="Invalid branch."
-                            )
-
+                            return CustomResponse.errorResponse(description="Invalid branch.")
                         examination.branch = branch
-
                     else:
                         examination.branch = None
 
-                # --------------------------------
-                # Dates
-                # --------------------------------
-
-                if start_date is not None:
-                    examination.start_date = start_date
-
-                if end_date is not None:
-                    examination.end_date = end_date
-
-                if result_date is not None:
-                    examination.result_date = result_date
-                if reporting_date is not None:
-                    examination.reporting_date = reporting_date
-
+                # ---------------- Dates (parsed, not text) ----------------
+                for field in ("start_date", "end_date", "result_date", "reporting_date"):
+                    if data.get(field) is None:
+                        continue
+                    if field == "reporting_date" and data.get(field) == "":
+                        examination.reporting_date = None
+                        continue
+                    parsed = parse_date(str(data.get(field)))
+                    if parsed is None:
+                        return CustomResponse.errorResponse(
+                            description=f"Invalid {field}. Use YYYY-MM-DD."
+                        )
+                    setattr(examination, field, parsed)
 
                 if examination.start_date > examination.end_date:
                     return CustomResponse.errorResponse(
                         description="Start date cannot be after end date."
                     )
 
-                if result_date is not None:
-                    if examination.result_date < examination.end_date:
+                if examination.result_date and examination.result_date < examination.end_date:
+                    return CustomResponse.errorResponse(
+                        description="Result date cannot be before examination end date."
+                    )
+
+                # ---------------- Status ----------------
+                if data.get("status") is not None:
+                    if data.get("status") not in Examination.Status.values:
                         return CustomResponse.errorResponse(
-                            description="Result date cannot be before examination end date."
+                            description=(
+                                "Invalid status. Use "
+                                f"{', '.join(Examination.Status.values)}."
+                            )
                         )
+                    examination.status = data.get("status")
 
-                if status is not None:
-                    examination.status = status
-                if instructions is not None:
-                    examination.instructions = instructions
+                if data.get("description") is not None:
+                    examination.description = data.get("description")
 
-                # --------------------------------
-                # Description
-                # --------------------------------
+                if data.get("instructions") is not None:
+                    examination.instructions = data.get("instructions")
 
-                if description is not None:
-                    examination.description = description
+                # ---------------- Duplicate name ----------------
+                if Examination.objects.filter(
+                    school=school,
+                    academic_year=examination.academic_year,
+                    name__iexact=examination.name,
+                ).exclude(id=examination.id).exists():
+                    return CustomResponse.errorResponse(
+                        description="Examination with this name already exists."
+                    )
 
-                # --------------------------------
-                # Grades
-                # --------------------------------
+                examination.save()
 
-                grade_ids = request.data.get("grade_ids")
+                # ---------------- Grades + schedules ----------------
+                grades_data = data.get("grades")
 
-                if grade_ids is not None:
-
+                if grades_data is None and data.get("grade_ids") is not None:
+                    grade_ids = data.get("grade_ids")
                     if not isinstance(grade_ids, list):
                         return CustomResponse.errorResponse(
                             description="grade_ids must be an array."
                         )
+                    # old body: grades only, schedules untouched
+                    grades_data = [{"grade_id": grade_id} for grade_id in grade_ids]
 
-                    grade_ids = list(set(grade_ids))
-
-                    if not grade_ids:
+                if grades_data is not None:
+                    if examination.status in LOCKED_EXAM_STATUSES:
                         return CustomResponse.errorResponse(
-                            description="At least one grade is required."
-                        )
-
-                    grades = Grade.objects.filter(
-                        id__in=grade_ids,
-                        school=school,
-                        academic_year=examination.academic_year,
-                        status=Grade.Status.ACTIVE,
-                    )
-
-                    if grades.count() != len(grade_ids):
-                        return CustomResponse.errorResponse(
-                            description="One or more grades are invalid."
-                        )
-
-                    # Replace existing grade mappings
-                    ExaminationGrade.objects.filter(
-                        examination=examination
-                    ).delete()
-
-                    ExaminationGrade.objects.bulk_create(
-                        [
-                            ExaminationGrade(
-                                examination=examination,
-                                grade=grade,
+                            description=(
+                                f"Grades and schedules of a {examination.status.lower()} "
+                                "examination can't be changed."
                             )
-                            for grade in grades
-                        ]
+                        )
+                    summary = sync_grades(examination, school, grades_data)
+
+                elif any(field in data for field in ("start_date", "end_date")):
+                    # Dates moved without schedules: existing schedules must still fit.
+                    outside = (
+                        ExaminationSchedule.objects
+                        .filter(examination=examination)
+                        .exclude(exam_date__range=(examination.start_date, examination.end_date))
+                        .select_related("grade", "subject")
+                        .first()
                     )
+                    if outside:
+                        raise ScheduleError(
+                            f"{outside.grade.name} - {outside.subject.name} on "
+                            f"{outside.exam_date} is outside the new exam dates. "
+                            "Send grades with schedules to move it."
+                        )
 
-                # --------------------------------
-                # Save Examination
-                # --------------------------------
+        except ScheduleError as exc:
+            return CustomResponse.errorResponse(description=str(exc))
 
-                examination.save()
-
-            application_logger.info(
-                "examination_updated",
-                examination_id=str(examination.id),
-                school_id=str(school.id),
+        except IntegrityError as exc:
+            # e.g. two existing schedules swapping subjects in one request
+            application_logger.warning(
+                "examination_update_integrity_error",
+                examination_id=str(examination_id),
+                error=str(exc),
+            )
+            return CustomResponse.errorResponse(
+                description=(
+                    "A grade can have each subject only once. If you are swapping "
+                    "subjects between two schedules, do it in two saves."
+                )
             )
 
-            return CustomResponse.successResponse(
-                data={
-                    "id": examination.id,
-                },
-                description="Examination updated successfully.",
-            )
-
-        except Exception as e:
-
+        except Exception as exc:
             application_logger.exception(
                 "examination_update_failed",
-                error=str(e),
+                error=str(exc),
                 examination_id=str(examination_id),
                 school_id=str(school.id),
             )
+            return CustomResponse.errorResponse(description="Failed to update examination.")
 
-            return CustomResponse.errorResponse(
-                description="Failed to update examination."
-            )
+        application_logger.info(
+            "examination_updated",
+            examination_id=str(examination.id),
+            school_id=str(school.id),
+            changes=summary,
+            updated_by=str(request.user.id),
+        )
+
+        # Response: the exam as it is now (same shape as create)
+        grades_out = []
+        schedules = (
+            ExaminationSchedule.objects
+            .filter(examination=examination)
+            .select_related("subject", "grade")
+            .order_by("grade__display_order", "exam_date", "start_time")
+        )
+        by_grade = {}
+        for schedule in schedules:
+            by_grade.setdefault(schedule.grade_id, []).append(schedule)
+
+        for link in (
+            ExaminationGrade.objects
+            .filter(examination=examination)
+            .select_related("grade")
+            .order_by("grade__display_order", "grade__name")
+        ):
+            grades_out.append({
+                "id": str(link.id),
+                "grade_id": str(link.grade_id),
+                "grade_name": link.grade.name,
+                "schedules": [schedule_data(s) for s in by_grade.get(link.grade_id, [])],
+            })
+
+        return CustomResponse.successResponse(
+            data={
+                "id": str(examination.id),
+                "name": examination.name,
+                "academic_year_id": str(examination.academic_year_id),
+                "examination_type_id": str(examination.examination_type_id),
+                "branch_id": str(examination.branch_id) if examination.branch_id else None,
+                "start_date": examination.start_date,
+                "end_date": examination.end_date,
+                "result_date": examination.result_date,
+                "reporting_date": examination.reporting_date,
+                "status": examination.status,
+                "description": examination.description,
+                "instructions": examination.instructions,
+                "grades": grades_out,
+                "changes": summary,
+            },
+            description="Examination updated successfully.",
+        )
 
 
 

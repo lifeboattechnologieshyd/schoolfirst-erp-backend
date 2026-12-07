@@ -1,18 +1,20 @@
 from datetime import date
 from decimal import Decimal
 
-from django.db.models import Count, DecimalField, F, Q, Sum, Value
+from django.db.models import Count, DecimalField, F, Q, Sum, Value, Avg, Max, Min, ExpressionWrapper
 from django.db.models.functions import Coalesce, TruncMonth
 
 from apps.activities.models import Activities
-from apps.attendance.models import Leave, StudentAttendance
+from apps.attendance.models import Leave, StudentAttendance, LeaveDay, StaffAttendance
 from apps.bulletin.models import Bulletin
-from apps.calendar.models import CalendarEvent
-from apps.core.models import UserRoles
+from apps.calendar.models import CalendarEvent, AcademicCalendarHoliday
+from apps.core.models import UserRoles, Permissions
 from apps.edutainment.models import Feed
+from apps.examination.models import Examination, ExaminationResult
 from apps.fee.models import StudentFee, StudentFeePayment
 from apps.ptm.models import ParentTeacherMeeting
-from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner
+from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner, StaffDocument, Grade, SchoolDocument, \
+    Section
 
 import uuid
 from datetime import datetime, time, timedelta
@@ -24,6 +26,9 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
 from apps.homework.models import Homework, HomeworkSubmission
+from apps.timetable.models import TimetableEntry, Timetable
+from apps.transport.models import Trip, RouteStop, TripStopStatus, Vehicle, Route, StudentTransport, VehicleAssignment
+from shared.helpers import get_user_permissions
 from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse
 from shared.permissions import HasPermission
@@ -1190,3 +1195,1703 @@ class HomeworkDashboardAPIView(APIView):
                 description="Unable to fetch homework dashboard.",
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+
+LEAVE_PREVIEW_LIMIT = 2
+
+STAFF_PRESENT_STATUSES = [
+    StaffAttendance.AttendanceStatus.PRESENT,
+    StaffAttendance.AttendanceStatus.LATE,
+    StaffAttendance.AttendanceStatus.HALF_DAY,
+]
+
+
+def get_daypart_greeting(now):
+    if now.hour < 12:
+        return "Good morning"
+    if now.hour < 17:
+        return "Good afternoon"
+    return "Good evening"
+
+
+def initials(name):
+    parts = [part for part in (name or "").split() if part]
+    return "".join(part[0] for part in parts[:2]).upper() or None
+
+
+def percent(part, whole):
+    return round(part * 100 / whole) if whole else 0
+
+
+# ---------------------------------------------------------------------
+# School today: students + staff present
+# ---------------------------------------------------------------------
+def build_school_today(school, academic_year, today):
+    students = Student.objects.filter(
+        school=school,
+        status=Student.Status.ACTIVE,
+    )
+
+    if academic_year:
+        students = students.filter(academic_year=academic_year)
+
+    total_students = students.count()
+
+    student_attendance = StudentAttendance.objects.filter(
+        school=school,
+        attendance_date=today,
+        student__in=students,
+    ).aggregate(
+        marked=Count("id"),
+        present=Count("id", filter=Q(status__in=PRESENT_STATUSES)),
+    )
+
+    staff = Staff.objects.filter(
+        school=school,
+        status=Staff.Status.ACTIVE,
+    )
+
+    total_staff = staff.count()
+
+    staff_attendance = StaffAttendance.objects.filter(
+        school=school,
+        attendance_date=today,
+        staff__in=staff,
+    ).aggregate(
+        marked=Count("id"),
+        present=Count("id", filter=Q(status__in=STAFF_PRESENT_STATUSES)),
+    )
+
+    students_present = student_attendance["present"]
+    staff_present = staff_attendance["present"]
+
+    return {
+        "date": today,
+        # Headline chip: "96% present" = students present today
+        "present_percentage": percent(students_present, total_students),
+        "students": {
+            "present": students_present,
+            "total": total_students,
+            "percentage": percent(students_present, total_students),
+            "marked": student_attendance["marked"],
+            # False before any class has marked attendance today
+            "attendance_marked": student_attendance["marked"] > 0,
+        },
+        "staff": {
+            "present": staff_present,
+            "total": total_staff,
+            "percentage": percent(staff_present, total_staff),
+            "marked": staff_attendance["marked"],
+            "attendance_marked": staff_attendance["marked"] > 0,
+        },
+    }
+
+
+# ---------------------------------------------------------------------
+# Leave requests: pending STAFF leaves wait for the principal
+# ---------------------------------------------------------------------
+def build_leave_requests(school, today):
+    pending = (
+        Leave.objects
+        .filter(
+            school=school,
+            applicant_type=Leave.ApplicantType.STAFF,
+            status=Leave.LeaveStatus.PENDING,
+            staff__isnull=False,
+        )
+        .select_related("staff")
+        .order_by("start_date", "created_at")
+    )
+
+    pending_count = pending.count()
+
+    # Approved leave covering today (leave dates can be non-consecutive,
+    # so check LeaveDay, not start/end dates).
+    staff_on_leave_today = (
+        LeaveDay.objects
+        .filter(
+            leave__school=school,
+            leave__applicant_type=Leave.ApplicantType.STAFF,
+            leave__status=Leave.LeaveStatus.APPROVED,
+            leave_date=today,
+        )
+        .values("leave__staff_id")
+        .distinct()
+        .count()
+    )
+
+    student_pending_count = Leave.objects.filter(
+        school=school,
+        applicant_type=Leave.ApplicantType.STUDENT,
+        status=Leave.LeaveStatus.PENDING,
+    ).count()
+
+    items = []
+
+    for leave in pending[:LEAVE_PREVIEW_LIMIT]:
+        staff = leave.staff
+
+        items.append({
+            "id": str(leave.id),
+            "staff": {
+                "id": str(staff.id),
+                "name": staff.name,
+                "initials": initials(staff.name),
+                "profile_image": staff.profile_image,
+                "staff_type": staff.staff_type,
+                "staff_type_label": staff.get_staff_type_display(),
+                "department": staff.department,
+                "department_label": (
+                    staff.get_department_display() if staff.department else None
+                ),
+            },
+            "leave_type": leave.leave_type,
+            "leave_type_label": leave.get_leave_type_display(),
+            "total_days": float(leave.total_days),
+            "start_date": leave.start_date,
+            "end_date": leave.end_date,
+            "reason": leave.reason,
+            "has_attachment": bool(leave.pdf),
+            "applied_at": leave.created_at,
+        })
+
+    return {
+        "pending_count": pending_count,
+        "staff_on_leave_today": staff_on_leave_today,
+        # "student_pending_count": student_pending_count,
+        "items": items,
+        # Approve / Decline -> PUT staff/leave/review/<id>
+        #   { "status": "APPROVED" | "REJECTED", "review_remarks": "" }
+    }
+
+
+# ---------------------------------------------------------------------
+# Modules grid + quick actions, from the user's permissions
+# ---------------------------------------------------------------------
+def build_access(user, school):
+    is_superadmin = UserRoles.objects.filter(
+        user=user,
+        role__role_name="SUPERADMIN",
+    ).exists()
+
+    permission_names = (
+        None if is_superadmin
+        else set(get_user_permissions(user, school_id=school.id))
+    )
+
+    permissions = Permissions.objects.select_related("module", "module__parent")
+
+    if permission_names is not None:
+        permissions = permissions.filter(permission_name__in=permission_names)
+
+    modules = {}
+
+    for permission in permissions:
+        module = permission.module
+
+        if module is None:
+            continue
+
+        top = module.parent or module   # show top-level modules only
+        modules.setdefault(top.id, {
+            "id": str(top.id),
+            "name": top.module_name,
+        })
+
+    def can(name):
+        return is_superadmin or name in permission_names
+
+    return {
+        "modules": sorted(modules.values(), key=lambda item: item["name"]),
+        "quick_actions": {
+            # Both open bulletin create; emergency = priority URGENT
+            "can_announce": can("bulletin.create"),
+            "can_emergency_broadcast": can("bulletin.create"),
+            "can_review_staff_leave": can("staff_leave.review"),
+        },
+    }
+
+
+class PrincipalDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "dashboard.principal"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(
+                description="School not found."
+            )
+
+        user = request.user
+        now = get_school_now()
+        today = now.date()
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            staff_profile = (
+                Staff.objects
+                .filter(user=user, school=school, status=Staff.Status.ACTIVE)
+                .first()
+            )
+
+            full_name = " ".join(
+                part for part in [user.first_name, user.last_name] if part
+            )
+
+            role_names = list(
+                UserRoles.objects
+                .filter(Q(school=school) | Q(school__isnull=True), user=user)
+                .values_list("role__role_name", flat=True)
+            )
+
+            access = build_access(user, school)
+
+            data = {
+                "header": {
+                    "greeting": get_daypart_greeting(now),
+                    "date": today,
+                    "time": now.strftime("%H:%M"),
+                    "user": {
+                        "id": str(user.id),
+                        "name": (
+                            staff_profile.name if staff_profile
+                            else (full_name or None)
+                        ),
+                        "initials": initials(
+                            staff_profile.name if staff_profile else full_name
+                        ),
+                        "profile_image": (
+                            staff_profile.profile_image if staff_profile else None
+                        ),
+                        "designation": (
+                            staff_profile.get_staff_type_display()
+                            if staff_profile else None
+                        ),
+                        "roles": role_names,
+                    },
+                    "school": {
+                        "id": str(school.id),
+                        "name": school.name,
+                        "code": school.code,
+                        "logo": school.logo,
+                    },
+                    "academic_year": (
+                        {"id": str(academic_year.id), "name": academic_year.name}
+                        if academic_year else None
+                    ),
+                },
+                "school_today": build_school_today(school, academic_year, today),
+                "leave_requests": build_leave_requests(school, today),
+                # No maintenance / ticket model in the project yet.
+                # "maintenance": None,
+                # "quick_actions": access["quick_actions"],
+                # "modules": access["modules"],
+            }
+
+        except Exception:
+            application_logger.exception(
+                "principal_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(user.id),
+            )
+
+            return CustomResponse.errorResponse(
+                description="Unable to fetch dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "principal_dashboard_fetched",
+            school_id=str(school.id),
+            requested_by=str(user.id),
+            pending_leaves=data["leave_requests"]["pending_count"],
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Dashboard fetched successfully.",
+        )
+
+
+
+ANALYTICS_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+
+# Status chips (class / subject average %)
+STATUS_BANDS = [
+    (Decimal("75"), "EXCELLENT", "Excellent"),
+    (Decimal("65"), "GOOD", "Good"),
+    (Decimal("50"), "AVERAGE", "Average"),
+    (Decimal("0"), "NEEDS_ATTENTION", "Needs attention"),
+]
+
+PERCENT_FIELD = DecimalField(max_digits=7, decimal_places=2)
+
+
+def _round(value, places=1):
+    if value is None:
+        return None
+    return float(round(Decimal(value), places))
+
+
+def performance_status(average):
+    if average is None:
+        return None
+    for minimum, code, label in STATUS_BANDS:
+        if Decimal(average) >= minimum:
+            return {"code": code, "label": label}
+    return None
+
+
+def current_academic_year(school):
+    today = timezone.now().astimezone(ANALYTICS_TIME_ZONE).date()
+    years = AcademicYear.objects.filter(school=school)
+
+    return (
+        years.filter(start_date__lte=today, end_date__gte=today)
+        .order_by("-start_date").first()
+        or years.order_by("-start_date").first()
+    )
+
+
+def results_queryset(school, include_draft, grade_ids):
+    """Results with a percentage and a pass flag per subject paper."""
+    queryset = ExaminationResult.objects.filter(
+        examination__school=school,
+        examination_schedule__maximum_marks__gt=0,
+    )
+
+    if not include_draft:
+        queryset = queryset.filter(status=ExaminationResult.Status.PUBLISHED)
+
+    if grade_ids:
+        queryset = queryset.filter(examination_schedule__grade_id__in=grade_ids)
+
+    return queryset.annotate(
+        percentage=ExpressionWrapper(
+            F("marks_obtained") * Decimal("100")
+            / F("examination_schedule__maximum_marks"),
+            output_field=PERCENT_FIELD,
+        )
+    )
+
+
+def exam_student_rows(results):
+    """
+    One row per student: subjects written, subjects failed, average %.
+    A student passes the exam when no subject is below passing marks.
+    """
+    return list(
+        results
+        .values(
+            "student_id",
+            "examination_schedule__grade_id",
+            "examination_schedule__grade__name",
+            "examination_schedule__grade__display_order",
+            "student__section_id",
+            "student__section__name",
+        )
+        .annotate(
+            subjects=Count("id"),
+            failed=Count(
+                "id",
+                filter=Q(marks_obtained__lt=F("examination_schedule__passing_marks")),
+            ),
+            average=Avg("percentage"),
+        )
+    )
+
+
+def class_stats(student_rows):
+    """Group student rows into Class (grade) - Section."""
+    classes = {}
+
+    for row in student_rows:
+        key = (row["examination_schedule__grade_id"], row["student__section_id"])
+
+        entry = classes.setdefault(key, {
+            "grade_id": str(row["examination_schedule__grade_id"]),
+            "grade_name": row["examination_schedule__grade__name"],
+            "display_order": row["examination_schedule__grade__display_order"],
+            "section_id": (
+                str(row["student__section_id"]) if row["student__section_id"] else None
+            ),
+            "section_name": row["student__section__name"],
+            "students": 0,
+            "passed": 0,
+            "average_sum": Decimal("0"),
+        })
+
+        entry["students"] += 1
+        entry["passed"] += 1 if row["failed"] == 0 else 0
+        entry["average_sum"] += Decimal(row["average"] or 0)
+
+    result = {}
+
+    for key, entry in classes.items():
+        students = entry.pop("students")
+        passed = entry.pop("passed")
+        average = entry.pop("average_sum") / students if students else None
+
+        label = entry["grade_name"]
+        if entry["section_name"]:
+            label = f"{label} - {entry['section_name']}"
+
+        result[key] = {
+            **entry,
+            "label": label,
+            "students": students,
+            "average_percentage": _round(average),
+            "pass_rate": _round(Decimal(passed) * 100 / students) if students else None,
+            "status": performance_status(average),
+        }
+
+    return result
+
+
+def exam_summary(results):
+    """Pass rate + school average for one exam's results."""
+    rows = exam_student_rows(results)
+    students = len(rows)
+    passed = sum(1 for row in rows if row["failed"] == 0)
+    school_average = results.aggregate(value=Avg("percentage"))["value"]
+
+    return {
+        "rows": rows,
+        "students": students,
+        "passed": passed,
+        "pass_rate": _round(Decimal(passed) * 100 / students) if students else None,
+        "school_average": _round(school_average),
+    }
+
+
+class ExamResultsAnalyticsAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "examination_result.analytics"
+
+    def get(self, request):
+        school = request.school
+        params = request.query_params
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        include_draft = str(params.get("include_draft", "")).lower() in ("1", "true", "yes")
+
+        # ------------------------------------------------------------
+        # Filters
+        # ------------------------------------------------------------
+        academic_year_id = params.get("academic_year_id")
+
+        if academic_year_id:
+            academic_year_uuid = parse_uuid(academic_year_id)
+            if academic_year_uuid is None:
+                return CustomResponse.errorResponse(description="Invalid academic_year_id.")
+            academic_year = AcademicYear.objects.filter(
+                id=academic_year_uuid, school=school,
+            ).first()
+            if academic_year is None:
+                return CustomResponse.errorResponse(description="Academic year not found.")
+        else:
+            academic_year = current_academic_year(school)
+            if academic_year is None:
+                return CustomResponse.errorResponse(description="No academic year found.")
+
+        grade_ids = []
+        if params.get("grade_ids"):
+            for raw in str(params.get("grade_ids")).split(","):
+                grade_uuid = parse_uuid(raw.strip())
+                if grade_uuid is None:
+                    return CustomResponse.errorResponse(description=f"Invalid grade id: {raw}.")
+                grade_ids.append(grade_uuid)
+
+        application_logger.info(
+            "exam_results_analytics_requested",
+            school_id=str(school.id),
+            academic_year_id=str(academic_year.id),
+            examination_id=params.get("examination_id"),
+            grade_ids=[str(g) for g in grade_ids],
+            include_draft=include_draft,
+            requested_by=str(request.user.id),
+        )
+
+        try:
+            all_results = results_queryset(school, include_draft, grade_ids)
+            year_results = all_results.filter(examination__academic_year=academic_year)
+
+            # Exams of the year that have results, in date order (trend + dropdown)
+            exam_ids_with_results = set(
+                year_results.values_list("examination_id", flat=True).distinct()
+            )
+
+            exams = list(
+                Examination.objects
+                .filter(
+                    school=school,
+                    academic_year=academic_year,
+                    id__in=exam_ids_with_results,
+                )
+                .exclude(status=Examination.Status.CANCELLED)
+                .select_related("examination_type")
+                .order_by("start_date", "created_at")
+            )
+
+            filter_options = {
+                "academic_year": {"id": str(academic_year.id), "name": academic_year.name},
+                "examinations": [
+                    {
+                        "id": str(exam.id),
+                        "name": exam.name,
+                        "examination_type": exam.examination_type.name if exam.examination_type else None,
+                        "start_date": exam.start_date,
+                        "status": exam.status,
+                    }
+                    for exam in exams
+                ],
+                "grades": [
+                    {"id": str(grade.id), "name": grade.name}
+                    for grade in Grade.objects.filter(
+                        school=school, academic_year=academic_year,
+                    ).order_by("display_order", "name")
+                ],
+            }
+
+            if not exams:
+                return CustomResponse.successResponse(
+                    data={
+                        "filters": filter_options,
+                        "selected_examination": None,
+                        "summary": None,
+                        "class_performance": [],
+                        "term_trend": [],
+                        "subject_performance": [],
+                    },
+                    description="No results found for the selected filters.",
+                )
+
+            # Selected exam (Term dropdown) - default: latest with results
+            examination_id = params.get("examination_id")
+            if examination_id:
+                examination_uuid = parse_uuid(examination_id)
+                selected = next((e for e in exams if e.id == examination_uuid), None)
+                if selected is None:
+                    return CustomResponse.errorResponse(
+                        description="Examination not found or has no results for these filters."
+                    )
+            else:
+                selected = exams[-1]
+
+            selected_index = exams.index(selected)
+            previous = exams[selected_index - 1] if selected_index > 0 else None
+
+            # ------------------------------------------------------------
+            # Summary cards
+            # ------------------------------------------------------------
+            exam_results = year_results.filter(examination=selected)
+            current = exam_summary(exam_results)
+            current_classes = class_stats(current["rows"])
+
+            previous_summary = None
+            previous_classes = {}
+            if previous:
+                previous_summary = exam_summary(year_results.filter(examination=previous))
+                previous_classes = class_stats(previous_summary["rows"])
+
+            def change(now, before):
+                if now is None or before is None:
+                    return None
+                return _round(Decimal(str(now)) - Decimal(str(before)))
+
+            ranked_classes = sorted(
+                current_classes.values(),
+                key=lambda c: (c["average_percentage"] is None, -(c["average_percentage"] or 0)),
+            )
+
+            top_class = ranked_classes[0] if ranked_classes else None
+
+            # Most improved: biggest gain in class average vs previous exam
+            most_improved = None
+            for key, entry in current_classes.items():
+                before = previous_classes.get(key)
+                if not before or entry["average_percentage"] is None or before["average_percentage"] is None:
+                    continue
+                gain = Decimal(str(entry["average_percentage"])) - Decimal(str(before["average_percentage"]))
+                if most_improved is None or gain > most_improved[1]:
+                    most_improved = (entry, gain)
+
+            summary = {
+                "overall_pass_rate": {
+                    "value": current["pass_rate"],
+                    "students": current["students"],
+                    "passed": current["passed"],
+                    "change_vs_previous": change(
+                        current["pass_rate"],
+                        previous_summary["pass_rate"] if previous_summary else None,
+                    ),
+                    "previous_examination": previous.name if previous else None,
+                },
+                "school_average": {
+                    "value": current["school_average"],
+                    "out_of": 100,
+                    "change_vs_previous": change(
+                        current["school_average"],
+                        previous_summary["school_average"] if previous_summary else None,
+                    ),
+                },
+                "top_performing_class": (
+                    {
+                        "label": top_class["label"],
+                        "grade_id": top_class["grade_id"],
+                        "section_id": top_class["section_id"],
+                        "average_percentage": top_class["average_percentage"],
+                    }
+                    if top_class else None
+                ),
+                "most_improved_class": (
+                    {
+                        "label": most_improved[0]["label"],
+                        "grade_id": most_improved[0]["grade_id"],
+                        "section_id": most_improved[0]["section_id"],
+                        "gain": _round(most_improved[1]),
+                        "average_percentage": most_improved[0]["average_percentage"],
+                    }
+                    if most_improved and most_improved[1] > 0 else None
+                ),
+            }
+
+            # ------------------------------------------------------------
+            # Class-wise table (best first)
+            # ------------------------------------------------------------
+            class_performance = [
+                {
+                    "label": entry["label"],
+                    "grade_id": entry["grade_id"],
+                    "grade_name": entry["grade_name"],
+                    "section_id": entry["section_id"],
+                    "section_name": entry["section_name"],
+                    "students": entry["students"],
+                    "average_percentage": entry["average_percentage"],
+                    "pass_rate": entry["pass_rate"],
+                    "status": entry["status"],
+                }
+                for entry in ranked_classes
+            ]
+
+            # ------------------------------------------------------------
+            # Term-wise trend: average % of every exam in the year
+            # ------------------------------------------------------------
+            exam_averages = {
+                row["examination_id"]: row["average"]
+                for row in (
+                    year_results
+                    .values("examination_id")
+                    .annotate(average=Avg("percentage"))
+                )
+            }
+
+            term_trend = [
+                {
+                    "examination_id": str(exam.id),
+                    "name": exam.name,
+                    "start_date": exam.start_date,
+                    "average_percentage": _round(exam_averages.get(exam.id)),
+                    "is_selected": exam.id == selected.id,
+                }
+                for exam in exams
+            ]
+
+            first_avg = term_trend[0]["average_percentage"]
+            selected_avg = term_trend[selected_index]["average_percentage"]
+            trend_change = (
+                change(selected_avg, first_avg)
+                if selected_index > 0 else None
+            )
+
+            # ------------------------------------------------------------
+            # Subject-wise table
+            # ------------------------------------------------------------
+            subject_rows = (
+                exam_results
+                .values(
+                    "examination_schedule__subject_id",
+                    "examination_schedule__subject__name",
+                )
+                .annotate(
+                    average=Avg("percentage"),
+                    highest_marks=Max("marks_obtained"),
+                    lowest_marks=Min("marks_obtained"),
+                    highest_percentage=Max("percentage"),
+                    lowest_percentage=Min("percentage"),
+                    total=Count("id"),
+                    passed=Count(
+                        "id",
+                        filter=Q(marks_obtained__gte=F("examination_schedule__passing_marks")),
+                    ),
+                )
+                .order_by("examination_schedule__subject__name")
+            )
+
+            subject_performance = [
+                {
+                    "subject_id": str(row["examination_schedule__subject_id"]),
+                    "subject_name": row["examination_schedule__subject__name"],
+                    "average_percentage": _round(row["average"]),
+                    "highest_score": _round(row["highest_marks"], 2),
+                    "lowest_score": _round(row["lowest_marks"], 2),
+                    "highest_percentage": _round(row["highest_percentage"]),
+                    "lowest_percentage": _round(row["lowest_percentage"]),
+                    "students": row["total"],
+                    "pass_rate": (
+                        _round(Decimal(row["passed"]) * 100 / row["total"])
+                        if row["total"] else None
+                    ),
+                    "status": performance_status(row["average"]),
+                }
+                for row in subject_rows
+            ]
+
+            data = {
+                "filters": filter_options,
+                "selected_examination": {
+                    "id": str(selected.id),
+                    "name": selected.name,
+                    "status": selected.status,
+                    "start_date": selected.start_date,
+                    "end_date": selected.end_date,
+                },
+                "include_draft": include_draft,
+                "summary": summary,
+                "class_performance": class_performance,
+                "term_trend": term_trend,
+                "term_trend_change": trend_change,   # selected exam avg - first exam avg
+                "subject_performance": subject_performance,
+                "status_bands": [
+                    {"code": code, "label": label, "min_percentage": float(minimum)}
+                    for minimum, code, label in STATUS_BANDS
+                ],
+            }
+
+        except Exception:
+            application_logger.exception(
+                "exam_results_analytics_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch results analytics."
+            )
+
+        application_logger.info(
+            "exam_results_analytics_fetched",
+            school_id=str(school.id),
+            examination_id=str(selected.id),
+            students=current["students"],
+            classes=len(class_performance),
+            subjects=len(subject_performance),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Results analytics fetched successfully.",
+        )
+
+
+
+
+SPARKLINE_POINTS = 7
+
+
+def staff_queryset(school, branch_id=None):
+    queryset = Staff.objects.filter(school=school, status=Staff.Status.ACTIVE)
+    if branch_id:
+        queryset = queryset.filter(branch_id=branch_id)
+    return queryset
+
+
+def headcount_trend(staff, today):
+    """Active staff who had joined by the end of each of the last N weeks."""
+    points = []
+    for weeks_back in range(SPARKLINE_POINTS - 1, -1, -1):
+        week_end = today - timedelta(days=7 * weeks_back)
+        points.append(staff.filter(joining_date__lte=week_end).count())
+    return points
+
+
+def build_staff_cards(school, staff, today):
+    teaching = staff.filter(staff_type=Staff.StaffType.TEACHER)
+    non_teaching = staff.exclude(staff_type=Staff.StaffType.TEACHER)
+
+    total = staff.count()
+
+    # ---------------- Present today + last 7 days -----------------
+    window_start = today - timedelta(days=SPARKLINE_POINTS - 1)
+
+    daily_present = {
+        row["attendance_date"]: row["present"]
+        for row in (
+            StaffAttendance.objects
+            .filter(
+                school=school,
+                staff__in=staff,
+                attendance_date__range=(window_start, today),
+            )
+            .values("attendance_date")
+            .annotate(present=Count("id", filter=Q(status__in=STAFF_PRESENT_STATUSES)))
+            .order_by()
+        )
+    }
+
+    present_today = daily_present.get(today, 0)
+    marked_today = StaffAttendance.objects.filter(
+        school=school, staff__in=staff, attendance_date=today,
+    ).count()
+
+    # ---------------- On leave today + last 7 days ----------------
+    leave_days = (
+        LeaveDay.objects
+        .filter(
+            leave__school=school,
+            leave__applicant_type=Leave.ApplicantType.STAFF,
+            leave__status=Leave.LeaveStatus.APPROVED,
+            leave__staff__in=staff,
+            leave_date__range=(window_start, today),
+        )
+        .select_related("leave")
+    )
+
+    on_leave_by_day = {}
+    today_by_type = {}
+    today_staff = set()
+
+    for leave_day in leave_days:
+        on_leave_by_day.setdefault(leave_day.leave_date, set()).add(leave_day.leave.staff_id)
+
+        if leave_day.leave_date == today and leave_day.leave.staff_id not in today_staff:
+            today_staff.add(leave_day.leave.staff_id)
+            leave_type = leave_day.leave.leave_type
+            today_by_type[leave_type] = today_by_type.get(leave_type, 0) + 1
+
+    leave_type_labels = dict(Leave.LeaveType.choices)
+
+    pending_requests = Leave.objects.filter(
+        school=school,
+        applicant_type=Leave.ApplicantType.STAFF,
+        status=Leave.LeaveStatus.PENDING,
+        staff__in=staff,
+    ).count()
+
+    days = [window_start + timedelta(days=i) for i in range(SPARKLINE_POINTS)]
+
+    return {
+        "total_staff": {
+            "count": total,
+            "trend": headcount_trend(staff, today),
+        },
+        "teaching_staff": {
+            "count": teaching.count(),
+            "trend": headcount_trend(teaching, today),
+        },
+        "non_teaching_staff": {
+            "count": non_teaching.count(),
+            "trend": headcount_trend(non_teaching, today),
+            "by_type": [
+                {"staff_type": row["staff_type"],
+                 "label": dict(Staff.StaffType.choices).get(row["staff_type"], row["staff_type"]),
+                 "count": row["count"]}
+                for row in non_teaching.values("staff_type").annotate(count=Count("id")).order_by("-count")
+            ],
+        },
+        "present_today": {
+            "count": present_today,
+            "percentage": percent(present_today, total),
+            "attendance_marked": marked_today > 0,
+            "trend": [daily_present.get(day, 0) for day in days],
+        },
+        "on_leave": {
+            "count": len(today_staff),
+            "by_type": [
+                {"leave_type": leave_type,
+                 "label": leave_type_labels.get(leave_type, leave_type),
+                 "count": count}
+                for leave_type, count in sorted(today_by_type.items(), key=lambda item: -item[1])
+            ],
+            "pending_requests": pending_requests,
+            "trend": [len(on_leave_by_day.get(day, set())) for day in days],
+        },
+        "trend_dates": days,
+    }
+
+
+def build_staff_by_department(school, staff, academic_year):
+    """
+    Teachers  -> their main subject (the subject they teach most periods
+                 of in the active timetable of the academic year).
+    Others    -> their department (Administration, Accounts, ...), or
+                 staff type when no department is set.
+    """
+    teachers = staff.filter(staff_type=Staff.StaffType.TEACHER)
+    non_teaching = staff.exclude(staff_type=Staff.StaffType.TEACHER)
+
+    entries = TimetableEntry.objects.filter(
+        teacher__in=teachers,
+        status=TimetableEntry.Status.ACTIVE,
+        timetable__school=school,
+        timetable__status=Timetable.Status.ACTIVE,
+    )
+
+    if academic_year:
+        entries = entries.filter(timetable__academic_year=academic_year)
+
+    # teacher -> {subject: periods}
+    periods = {}
+    for row in (
+        entries
+        .values("teacher_id", "subject_id", "subject__name")
+        .annotate(periods=Count("id"))
+        .order_by()
+    ):
+        periods.setdefault(row["teacher_id"], []).append(row)
+
+    groups = {}
+
+    def add(key, label, kind):
+        entry = groups.setdefault(key, {"key": key, "label": label, "type": kind, "count": 0})
+        entry["count"] += 1
+
+    for teacher_id in teachers.values_list("id", flat=True):
+        subjects = periods.get(teacher_id)
+        if subjects:
+            main = max(subjects, key=lambda row: (row["periods"], row["subject__name"]))
+            add(f"subject:{main['subject_id']}", main["subject__name"], "SUBJECT")
+        else:
+            add("subject:unassigned", "Teachers (no timetable)", "UNASSIGNED")
+
+    department_labels = dict(Staff.Department.choices)
+    type_labels = dict(Staff.StaffType.choices)
+
+    for department, staff_type in non_teaching.values_list("department", "staff_type"):
+        if department:
+            add(f"department:{department}", department_labels.get(department, department), "DEPARTMENT")
+        else:
+            add(f"type:{staff_type}", type_labels.get(staff_type, staff_type), "STAFF_TYPE")
+
+    items = sorted(groups.values(), key=lambda item: (-item["count"], item["label"]))
+    largest = items[0]["count"] if items else 0
+
+    for item in items:
+        # bar width relative to the biggest group
+        item["bar_percentage"] = percent(item["count"], largest)
+
+    return items
+
+
+class StaffDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "staff.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        today = get_school_now().date()
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+            staff = staff_queryset(school, branch_id)
+
+            data = {
+                "date": today,
+                "branch_id": str(branch_id) if branch_id else None,
+                "academic_year": (
+                    {"id": str(academic_year.id), "name": academic_year.name}
+                    if academic_year else None
+                ),
+                "cards": build_staff_cards(school, staff, today),
+                "staff_by_department": build_staff_by_department(school, staff, academic_year),
+            }
+
+        except Exception:
+            application_logger.exception(
+                "staff_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch staff dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "staff_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            total_staff=data["cards"]["total_staff"]["count"],
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Staff dashboard fetched successfully.",
+        )
+
+HIGH_DENSITY_UTILIZATION = 90          # % of seats filled
+DELAY_TOLERANCE_MINUTES = 5            # up to 5 min late = on schedule
+LICENSE_EXPIRY_WARNING_DAYS = 30
+LIVE_TRIPS_DEFAULT_LIMIT = 10
+
+
+def active_assignments(school, today, branch_id=None):
+    queryset = VehicleAssignment.objects.filter(
+        school=school,
+        status=VehicleAssignment.Status.ACTIVE,
+        effective_from__lte=today,
+    ).filter(Q(effective_to__isnull=True) | Q(effective_to__gte=today))
+
+    if branch_id:
+        queryset = queryset.filter(branch_id=branch_id)
+
+    return queryset
+
+
+def build_transport_cards(school, today, academic_year, branch_id):
+    assignments = active_assignments(school, today, branch_id).select_related("vehicle", "route")
+
+    # ---------------- Students per assignment ----------------
+    students = StudentTransport.objects.filter(
+        school=school,
+        status=StudentTransport.Status.ACTIVE,
+        vehicle_assignment__in=assignments,
+    )
+    if academic_year:
+        students = students.filter(academic_year=academic_year)
+
+    students_by_assignment = {
+        row["vehicle_assignment_id"]: row["count"]
+        for row in students.values("vehicle_assignment_id").annotate(count=Count("id")).order_by()
+    }
+
+    # ---------------- Routes ----------------
+    routes = Route.objects.filter(school=school, status=Route.Status.ACTIVE)
+    if branch_id:
+        routes = routes.filter(branch_id=branch_id)
+
+    route_load = {}       # route_id -> {"students", "seats"}
+    seats_total = 0
+    vehicle_ids_in_service = set()
+
+    for assignment in assignments:
+        capacity = assignment.vehicle.capacity or 0
+        load = route_load.setdefault(assignment.route_id, {"students": 0, "seats": 0})
+        load["students"] += students_by_assignment.get(assignment.id, 0)
+
+        # count each vehicle's seats once even if it runs two shifts
+        if assignment.vehicle_id not in vehicle_ids_in_service:
+            seats_total += capacity
+            vehicle_ids_in_service.add(assignment.vehicle_id)
+        load["seats"] += capacity
+
+    high_density_routes = sum(
+        1 for load in route_load.values()
+        if load["seats"] and percent(load["students"], load["seats"]) >= HIGH_DENSITY_UTILIZATION
+    )
+
+    # ---------------- Vehicles ----------------
+    vehicles = Vehicle.objects.filter(school=school)
+    if branch_id:
+        vehicles = vehicles.filter(branch_id=branch_id)
+
+    vehicle_counts = {
+        row["status"]: row["count"]
+        for row in vehicles.values("status").annotate(count=Count("id")).order_by()
+    }
+    total_vehicles = sum(vehicle_counts.values())
+
+    on_trip_now = (
+        Trip.objects
+        .filter(school=school, trip_date=today, status=Trip.Status.STARTED)
+        .filter(**({"branch_id": branch_id} if branch_id else {}))
+        .values("vehicle_assignment__vehicle_id")
+        .distinct()
+        .count()
+    )
+
+    # ---------------- Drivers + licenses ----------------
+    drivers = Staff.objects.filter(
+        school=school,
+        status=Staff.Status.ACTIVE,
+        staff_type=Staff.StaffType.DRIVER,
+    )
+    if branch_id:
+        drivers = drivers.filter(branch_id=branch_id)
+
+    driver_ids = list(drivers.values_list("id", flat=True))
+
+    licenses = StaffDocument.objects.filter(
+        staff_id__in=driver_ids,
+        document_type=StaffDocument.DocumentType.DRIVING_LICENSE,
+    )
+
+    valid_license = set(
+        licenses.filter(is_verified=True)
+        .filter(Q(expiry_date__isnull=True) | Q(expiry_date__gte=today))
+        .values_list("staff_id", flat=True)
+    )
+    expiring_soon = set(
+        licenses.filter(
+            is_verified=True,
+            expiry_date__gte=today,
+            expiry_date__lte=today + timedelta(days=LICENSE_EXPIRY_WARNING_DAYS),
+        ).values_list("staff_id", flat=True)
+    )
+    expired = set(
+        licenses.filter(expiry_date__lt=today).values_list("staff_id", flat=True)
+    ) - valid_license
+    with_license = set(licenses.values_list("staff_id", flat=True))
+
+    assigned_drivers = set(
+        active_assignments(school, today, branch_id).values_list("driver_id", flat=True)
+    )
+
+    transported = sum(students_by_assignment.values())
+
+    return {
+        "routes": {
+            "active": routes.count(),
+            "high_density": high_density_routes,
+            "high_density_threshold": HIGH_DENSITY_UTILIZATION,
+        },
+        "vehicles": {
+            "active": vehicle_counts.get(Vehicle.Status.ACTIVE, 0),
+            "total": total_vehicles,
+            "in_maintenance": vehicle_counts.get(Vehicle.Status.MAINTENANCE, 0),
+            "out_of_service": vehicle_counts.get(Vehicle.Status.OUT_OF_SERVICE, 0),
+            "on_trip_now": on_trip_now,
+        },
+        "drivers": {
+            "total": len(driver_ids),
+            "assigned": len(assigned_drivers & set(driver_ids)),
+            "licenses_verified": len(valid_license),
+            "licenses_missing": len(set(driver_ids) - with_license),
+            "licenses_expired": len(expired),
+            "licenses_expiring_soon": len(expiring_soon),
+            "all_licenses_verified": bool(driver_ids) and len(valid_license) == len(driver_ids),
+        },
+        "students": {
+            "transported": transported,
+            "seats": seats_total,
+            "utilization": percent(transported, seats_total),
+        },
+    }
+
+
+def _local_time(value):
+    return value.astimezone(SCHOOL_TIME_ZONE) if value else None
+
+
+def build_live_trips(school, today, branch_id, limit):
+    trips = (
+        Trip.objects
+        .filter(school=school, trip_date=today)
+        .exclude(status=Trip.Status.CANCELLED)
+        .select_related(
+            "vehicle_assignment__route",
+            "vehicle_assignment__vehicle",
+            "vehicle_assignment__driver",
+            "vehicle_assignment__attendant",
+        )
+        .order_by("scheduled_start_time")
+    )
+    if branch_id:
+        trips = trips.filter(branch_id=branch_id)
+
+    # Live first, then upcoming, then completed
+    order = {Trip.Status.STARTED: 0, Trip.Status.SCHEDULED: 1, Trip.Status.COMPLETED: 2}
+    trips = sorted(trips, key=lambda t: (order.get(t.status, 3), t.scheduled_start_time))[:limit]
+
+    if not trips:
+        return []
+
+    trip_ids = [trip.id for trip in trips]
+    route_ids = {trip.vehicle_assignment.route_id for trip in trips}
+
+    # Last reached stop per trip
+    last_reached = {}
+    for status_row in (
+        TripStopStatus.objects
+        .filter(trip_id__in=trip_ids, status=TripStopStatus.Status.REACHED)
+        .select_related("stop")
+        .order_by("trip_id", "reached_time")
+    ):
+        last_reached[status_row.trip_id] = status_row
+
+    # Scheduled time per (route, stop), and last stop per route
+    route_stops = {}
+    last_stop = {}
+    for rs in RouteStop.objects.filter(route_id__in=route_ids).select_related("stop").order_by("route_id", "stop_order"):
+        route_stops[(rs.route_id, rs.stop_id)] = rs
+        last_stop[rs.route_id] = rs
+
+    rows = []
+
+    for trip in trips:
+        assignment = trip.vehicle_assignment
+        route = assignment.route
+        is_morning = trip.shift == Trip.Shift.MORNING
+        reached = last_reached.get(trip.id)
+
+        # ---- delay at the last reached stop ----
+        delay_minutes = None
+        if reached and reached.reached_time:
+            rs = route_stops.get((route.id, reached.stop_id))
+            planned = (rs.pickup_time if is_morning else rs.drop_time) if rs else None
+            if planned:
+                actual = _local_time(reached.reached_time)
+                planned_dt = datetime.combine(today, planned, tzinfo=SCHOOL_TIME_ZONE)
+                delay_minutes = max(int((actual - planned_dt).total_seconds() // 60), 0)
+
+        # ---- ETA at destination ----
+        final = last_stop.get(route.id)
+        planned_end = (
+            (final.pickup_time if is_morning else final.drop_time) if final else None
+        ) or trip.scheduled_end_time
+
+        eta = None
+        if trip.status == Trip.Status.COMPLETED and trip.actual_end_time:
+            eta = _local_time(trip.actual_end_time).time()
+        elif planned_end:
+            eta_dt = datetime.combine(today, planned_end) + timedelta(minutes=delay_minutes or 0)
+            eta = eta_dt.time()
+
+        # ---- status chip ----
+        if trip.status == Trip.Status.COMPLETED:
+            live_status = {"code": "COMPLETED", "label": "Completed"}
+        elif trip.status == Trip.Status.SCHEDULED:
+            live_status = {"code": "SCHEDULED", "label": "Scheduled"}
+        elif delay_minutes and delay_minutes > DELAY_TOLERANCE_MINUTES:
+            live_status = {"code": "DELAYED", "label": f"Delayed ({delay_minutes}m)"}
+        else:
+            live_status = {"code": "ON_SCHEDULE", "label": "On Schedule"}
+
+        driver = assignment.driver
+        attendant = assignment.attendant
+
+        rows.append({
+            "trip_id": str(trip.id),
+            "shift": trip.shift,
+            "route": {"id": str(route.id), "name": route.route_name, "code": route.route_code},
+            "vehicle": {
+                "id": str(assignment.vehicle_id),
+                "vehicle_number": assignment.vehicle.vehicle_number,
+                "registration_number": assignment.vehicle.registration_number,
+            },
+            "driver": {"id": str(driver.id), "name": driver.name, "mobile": driver.mobile} if driver else None,
+            "attendant": {"id": str(attendant.id), "name": attendant.name, "mobile": attendant.mobile} if attendant else None,
+            "current_stop": (
+                {
+                    "id": str(reached.stop_id),
+                    "name": reached.stop.stop_name,
+                    "reached_at": _local_time(reached.reached_time),
+                }
+                if reached else None
+            ),
+            "scheduled_start_time": trip.scheduled_start_time,
+            "eta_destination": eta.strftime("%H:%M") if eta else None,
+            "delay_minutes": delay_minutes,
+            "trip_status": trip.status,
+            "status": live_status,
+        })
+
+    return rows
+
+
+class TransportDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "transport.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        try:
+            limit = int(request.query_params.get("trips_limit", LIVE_TRIPS_DEFAULT_LIMIT))
+        except (TypeError, ValueError):
+            return CustomResponse.errorResponse(description="trips_limit must be a number.")
+        limit = max(1, min(limit, 50))
+
+        now = get_school_now()
+        today = now.date()
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            data = {
+                "date": today,
+                "time": now.strftime("%H:%M"),
+                "branch_id": str(branch_id) if branch_id else None,
+                "cards": build_transport_cards(school, today, academic_year, branch_id),
+                "live_trips": build_live_trips(school, today, branch_id, limit),
+            }
+
+        except Exception:
+            application_logger.exception(
+                "transport_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch transport dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "transport_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            live_trips=len(data["live_trips"]),
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Transport dashboard fetched successfully.",
+        )
+
+
+STUDENT_TREND_WEEKS = 8
+
+
+def week_ends(today, weeks):
+    """End date of each of the last N weeks, oldest first (last = today)."""
+    return [today - timedelta(days=7 * back) for back in range(weeks - 1, -1, -1)]
+
+
+class StudentDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "student.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        today = get_school_now().date()
+        this_month = month_start(today)
+        last_month = month_start(today, 1)
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            students = Student.objects.filter(school=school, status=Student.Status.ACTIVE)
+            if academic_year:
+                students = students.filter(academic_year=academic_year)
+            if branch_id:
+                students = students.filter(branch_id=branch_id)
+
+            total = students.count()
+
+            # New admissions = admission_date in the period
+            admitted_this_month = students.filter(admission_date__gte=this_month).count()
+            admitted_last_month = students.filter(
+                admission_date__gte=last_month,
+                admission_date__lt=this_month,
+            ).count()
+
+            ends = week_ends(today, STUDENT_TREND_WEEKS)
+
+            # Sparkline 1: students on roll at the end of each week
+            total_trend = [
+                students.filter(admission_date__lte=end).count() for end in ends
+            ]
+
+            # Sparkline 2: admissions per week
+            admission_trend = [
+                students.filter(
+                    admission_date__gt=end - timedelta(days=7),
+                    admission_date__lte=end,
+                ).count()
+                for end in ends
+            ]
+
+            by_enrollment_type = {
+                row["enrollment_type"]: row["count"]
+                for row in students.values("enrollment_type").annotate(count=Count("id")).order_by()
+            }
+
+            by_gender = {
+                row["gender"]: row["count"]
+                for row in students.values("gender").annotate(count=Count("id")).order_by()
+            }
+
+            grades = Grade.objects.filter(school=school, status=Grade.Status.ACTIVE)
+            if academic_year:
+                grades = grades.filter(academic_year=academic_year)
+            if branch_id:
+                grades = grades.filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+
+            sections = Section.objects.filter(grade__in=grades, status=Section.Status.ACTIVE)
+
+            sections_without_teacher = sections.filter(class_teacher__isnull=True).count()
+
+            data = {
+                "date": today,
+                "branch_id": str(branch_id) if branch_id else None,
+                "academic_year": (
+                    {"id": str(academic_year.id), "name": academic_year.name}
+                    if academic_year else None
+                ),
+                "total_students": {                       # card 1
+                    "count": total,
+                    "added_this_month": admitted_this_month,   # "+12 this month"
+                    "trend": total_trend,
+                },
+                "admissions": {                           # card 2
+                    # No admission-application model yet, so there is no
+                    # "pending" state: this is NEW admissions this month.
+                    "pending": None,
+                    "this_month": admitted_this_month,
+                    "last_month": admitted_last_month,
+                    "by_enrollment_type": {
+                        "NEW": by_enrollment_type.get(Student.EnrollmentType.NEW, 0),
+                        "TRANSFER": by_enrollment_type.get(Student.EnrollmentType.TRANSFER, 0),
+                        "RE_ADMISSION": by_enrollment_type.get(Student.EnrollmentType.RE_ADMISSION, 0),
+                    },
+                    "trend": admission_trend,
+                },
+                "gender": {
+                    "MALE": by_gender.get(Student.Gender.MALE, 0),
+                    "FEMALE": by_gender.get(Student.Gender.FEMALE, 0),
+                    "OTHER": by_gender.get(Student.Gender.OTHER, 0),
+                },
+                "classes": {
+                    "grades": grades.count(),
+                    "sections": sections.count(),
+                    "sections_without_class_teacher": sections_without_teacher,
+                },
+                "trend_week_ends": ends,
+            }
+
+        except Exception:
+            application_logger.exception(
+                "student_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch student dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "student_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            total_students=total,
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Student dashboard fetched successfully.",
+        )
+
+
+
+SCHOOL_ADMIN_ROLES = ["SCHOOL_ADMIN", "PRINCIPAL", "ADMIN"]
+
+UPCOMING_HOLIDAY_DAYS = 30
+
+# Fields checked for "profile completeness" on the School Profile card
+SCHOOL_PROFILE_FIELDS = [
+    "logo", "email", "phone_number", "address", "city", "state",
+    "pincode", "website", "principal_name", "established_year",
+    "primary_color",
+]
+
+
+def school_profile_status(school):
+    missing = [
+        field for field in SCHOOL_PROFILE_FIELDS
+        if getattr(school, field) in (None, "")
+    ]
+    done = len(SCHOOL_PROFILE_FIELDS) - len(missing)
+
+    return {
+        "completeness": round(done * 100 / len(SCHOOL_PROFILE_FIELDS)),
+        "missing_fields": missing,
+        "email_verified": school.is_email_verified,
+        "phone_verified": school.is_phone_verified,
+    }
+
+
+class SchoolManagementDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "school.dashboard"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        branch_header = request.headers.get("X-Branch-Id")
+        branch_id = parse_uuid(branch_header) if branch_header else None
+
+        if branch_header and branch_id is None:
+            return CustomResponse.errorResponse(description="Invalid X-Branch-Id.")
+
+        now = get_school_now()
+        today = now.date()
+        this_month_start = local_start(month_start(today))
+        ends = week_ends(today, STUDENT_TREND_WEEKS)
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+
+            # ---------------- Policies (school documents) ----------------
+            policies = SchoolDocument.objects.filter(school=school).exclude(
+                status=SchoolDocument.Status.INACTIVE,
+            )
+            if branch_id:
+                policies = policies.filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+
+            policy_counts = {
+                row["status"]: row["count"]
+                for row in policies.values("status").annotate(count=Count("id")).order_by()
+            }
+
+            policies_trend = [
+                policies.filter(created_at__lt=local_start(end + timedelta(days=1))).count()
+                for end in ends
+            ]
+
+            # ---------------- Admins ----------------
+            admin_roles = (
+                UserRoles.objects
+                .filter(
+                    school=school,
+                    role__role_name__in=SCHOOL_ADMIN_ROLES,
+                    user__is_active=True,
+                )
+            )
+
+            admins_by_role = {
+                row["role__role_name"]: row["count"]
+                for row in (
+                    admin_roles.values("role__role_name")
+                    .annotate(count=Count("user_id", distinct=True))
+                    .order_by()
+                )
+            }
+
+            admins_trend = [
+                admin_roles.filter(created_at__lt=local_start(end + timedelta(days=1)))
+                .values("user_id").distinct().count()
+                for end in ends
+            ]
+
+            # ---------------- Calendar ----------------
+            holidays = AcademicCalendarHoliday.objects.filter(
+                calendar__school=school,
+                date__gte=today,
+                date__lte=today + timedelta(days=UPCOMING_HOLIDAY_DAYS),
+            )
+            if academic_year:
+                holidays = holidays.filter(calendar__academic_year=academic_year)
+
+            next_holiday = holidays.order_by("date").first()
+
+            # ---------------- Banners ----------------
+            banners = SchoolBanner.objects.filter(school=school, is_active=True)
+            if branch_id:
+                banners = banners.filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+
+            data = {
+                "date": today,
+                "branch_id": str(branch_id) if branch_id else None,
+
+                "total_policies": {                      # card 1
+                    "count": policies.count(),
+                    "active": policy_counts.get(SchoolDocument.Status.ACTIVE, 0),
+                    "draft": policy_counts.get(SchoolDocument.Status.DRAFT, 0),
+                    "added_this_month": policies.filter(created_at__gte=this_month_start).count(),
+                    "trend": policies_trend,
+                },
+
+                "active_admins": {                       # card 2
+                    "count": admin_roles.values("user_id").distinct().count(),
+                    "added_this_month": (
+                        admin_roles.filter(created_at__gte=this_month_start)
+                        .values("user_id").distinct().count()
+                    ),
+                    "by_role": [
+                        {"role": role, "count": admins_by_role.get(role, 0)}
+                        for role in SCHOOL_ADMIN_ROLES
+                    ],
+                    "trend": admins_trend,
+                },
+
+                # Small status lines for the module cards (optional in UI)
+                "school_profile": school_profile_status(school),
+                "calendar": {
+                    "upcoming_holidays": holidays.count(),
+                    "window_days": UPCOMING_HOLIDAY_DAYS,
+                    "next_holiday": (
+                        {"date": next_holiday.date, "title": next_holiday.title}
+                        if next_holiday else None
+                    ),
+                },
+                "banners": {
+                    "active": banners.count(),
+                },
+
+                "trend_week_ends": ends,
+            }
+
+        except Exception:
+            application_logger.exception(
+                "school_management_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch school management dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "school_management_dashboard_fetched",
+            school_id=str(school.id),
+            branch_id=str(branch_id) if branch_id else None,
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="School management dashboard fetched successfully.",
+        )
