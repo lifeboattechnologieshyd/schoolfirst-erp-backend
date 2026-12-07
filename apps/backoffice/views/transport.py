@@ -3572,6 +3572,7 @@ class RouteStopListAPIView(APIView):
                 stop = route_stop.stop
 
                 stops.append({
+                    "route_stop_id": str(route_stop.id),
                     "id": str(stop.id),
                     "stop_name": stop.stop_name,
                     "stop_code": stop.stop_code,
