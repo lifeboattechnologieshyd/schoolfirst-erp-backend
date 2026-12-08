@@ -15,7 +15,7 @@ from shared.permissions import HasPermission
 from shared.utils.logger import application_logger, audit_logger
 from shared.utils.transport import update_live_location
 
-from django.db.models import Count, Q, Prefetch
+from django.db.models import Count, Q, Prefetch, F
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
