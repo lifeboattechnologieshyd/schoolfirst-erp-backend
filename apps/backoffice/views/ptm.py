@@ -9,7 +9,7 @@ from rest_framework.views import APIView
 from apps.ptm.models import ParentTeacherMeeting, ParentTeacherMeetingSection, ParentTeacherMeetingResponse, \
     ParentTeacherMeetingStaff
 from apps.school.models.school import AcademicYear, Branch, Grade, Section, Student, Staff
-from shared.mixins import CustomResponse
+from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
 from shared.utils.logger import application_logger
 from django.db import transaction
@@ -351,6 +351,8 @@ class ParentTeacherMeetingListAPIView(APIView):
 
     required_permission = "parent_teacher_meeting.view"
 
+    pagination_class = CustomPageNumberPagination
+
     def get(self, request):
 
         school = request.school
@@ -444,8 +446,15 @@ class ParentTeacherMeetingListAPIView(APIView):
             "-start_time",
         )
 
-        data = []
+        total = meetings.count()
 
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(meetings, request, view=self)
+
+        if page is None:
+            page = meetings
+
+        data = []
         for meeting in meetings:
 
             data.append({
@@ -518,7 +527,7 @@ class ParentTeacherMeetingListAPIView(APIView):
         return CustomResponse.successResponse(
             description="Parent teacher meetings fetched successfully.",
             data=data,
-            total_count=len(data),
+            total=total,
         )
 
 
