@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "aefb33ea-601f-4ee1-b974-eccad79e1689",
+    "_postman_id": "61a75760-22b9-4116-85d6-180e4d25aa91",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9598,7 +9598,7 @@
           }
         },
         {
-          "name": "Principal Dashboard [GET]",
+          "name": "Principal Calendar Dashboard [GET]",
           "request": {
             "method": "GET",
             "header": [
@@ -9606,6 +9606,12 @@
                 "key": "X-School-Id",
                 "value": "{{schoolId}}",
                 "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
               }
             ],
             "url": {
@@ -9620,7 +9626,7 @@
                 "principal"
               ]
             },
-            "description": "View: PrincipalDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: dashboard.principal\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: PrincipalCalendarDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: academic_calendar.view\nGET dashboard/principal/calendar\nHeader X-Branch-Id optional.\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -19563,7 +19569,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"route_name\": \"Sample route name\",\n  \"route_code\": \"Sample route code\",\n  \"source\": \"Sample source\",\n  \"destination\": \"Sample destination\",\n  \"shift\": \"Sample shift\",\n  \"total_distance\": 1,\n  \"estimated_duration\": 1,\n  \"status\": \"ACTIVE\",\n  \"stops\": [\n    {\n      \"stop_id\": \"{{stopId}}\",\n      \"stop_order\": 1,\n      \"pickup_time\": \"09:00\",\n      \"drop_time\": \"09:00\",\n      \"estimated_travel_time\": \"09:00\",\n      \"distance_from_previous_stop\": 1\n    }\n  ]\n}",
+              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"shift\": \"Sample shift\",\n  \"status\": \"ACTIVE\",\n  \"total_distance\": 1,\n  \"estimated_duration\": 1,\n  \"stops\": [],\n  \"route_code\": \"Sample route code\",\n  \"route_name\": \"Sample route name\",\n  \"source\": \"Sample source\",\n  \"destination\": \"Sample destination\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
