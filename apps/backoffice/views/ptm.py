@@ -143,7 +143,6 @@ class CreateParentTeacherMeetingAPIView(APIView):
         sections = Section.objects.filter(
             id__in=section_ids,
             grade=grade,
-            branch=branch,
         )
 
         if sections.count() != len(section_ids):
@@ -157,7 +156,7 @@ class CreateParentTeacherMeetingAPIView(APIView):
             )
 
             return CustomResponse.errorResponse(
-                description="One or more sections are invalid."
+                description="One or more sections are not belong to this grade."
             )
         staffs_payload = request.data.get("staffs", [])
 
