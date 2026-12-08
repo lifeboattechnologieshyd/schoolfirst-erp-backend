@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 from django.db.models import Q
 
@@ -483,3 +483,89 @@ def filter_events_in_range(events, from_date=None, to_date=None):
         )
 
     return events
+
+
+def get_term_working_days(calendar, from_date=None, to_date=None, include_dates=False):
+    """
+    calendar   : AcademicCalendar (its term gives the date range)
+    from_date  : optional, count from this date (clipped to the term)
+    to_date    : optional, count up to this date (clipped to the term),
+                 e.g. today -> "working days so far"
+    """
+    term = calendar.term
+
+    start = max(term.start_date, from_date) if from_date else term.start_date
+    end = min(term.end_date, to_date) if to_date else term.end_date
+
+    empty = {
+        "start_date": start,
+        "end_date": end,
+        "total_days": 0,
+        "working_days": 0,
+        "weekend_days": 0,
+        "holiday_days": 0,
+    }
+
+    if start > end:
+        return {**empty, **({"dates": [], "holidays": []} if include_dates else {})}
+
+    # ---------- holidays overlapping the range (one query) ----------
+    holiday_events = list(
+        filter_events_in_range(
+            CalendarEvent.objects.filter(
+                calendar=calendar,
+                event_type=CalendarEvent.EventType.HOLIDAY,
+                status=CalendarEvent.Status.ACTIVE,
+            ),
+            start,
+            end,
+        ).values("title", "event_date", "end_date")
+    )
+
+    holiday_titles = {}            # date -> title
+    for event in holiday_events:
+        last = event["end_date"] or event["event_date"]
+        day = max(event["event_date"], start)
+        while day <= min(last, end):
+            holiday_titles.setdefault(day, event["title"])
+            day += timedelta(days=1)
+
+    # ---------- weekend rules (one query) ----------
+    rules = list(AcademicCalendarWeekendRule.objects.filter(calendar=calendar))
+
+    working_dates = []
+    weekend_days = 0
+    holiday_days = 0
+    total_days = 0
+
+    day = start
+    while day <= end:
+        total_days += 1
+
+        if day in holiday_titles:
+            # a holiday wins even if it falls on a weekend
+            holiday_days += 1
+        elif any(weekend_rule_applies(rule, day) for rule in rules):
+            weekend_days += 1
+        else:
+            working_dates.append(day)
+
+        day += timedelta(days=1)
+
+    result = {
+        "start_date": start,
+        "end_date": end,
+        "total_days": total_days,
+        "working_days": len(working_dates),
+        "weekend_days": weekend_days,
+        "holiday_days": holiday_days,
+    }
+
+    if include_dates:
+        result["dates"] = working_dates
+        result["holidays"] = [
+            {"date": holiday_date, "title": title}
+            for holiday_date, title in sorted(holiday_titles.items())
+        ]
+
+    return result

@@ -3,15 +3,16 @@ from decimal import Decimal
 
 from django.db.models import Count, DecimalField, F, Q, Sum, Value, Avg, Max, Min, ExpressionWrapper
 from django.db.models.functions import Coalesce, TruncMonth
+from django.utils.dateparse import parse_date
 
 from apps.activities.models import Activities
 from apps.attendance.models import Leave, StudentAttendance, LeaveDay, StaffAttendance
 from apps.bulletin.models import Bulletin
-from apps.calendar.models import CalendarEvent, AcademicCalendarHoliday
+from apps.calendar.models import CalendarEvent, AcademicCalendarHoliday, AcademicCalendar
 from apps.core.models import UserRoles, Permissions
 from apps.edutainment.models import Feed
-from apps.examination.models import Examination, ExaminationResult
-from apps.fee.models import StudentFee, StudentFeePayment
+from apps.examination.models import Examination, ExaminationResult, ExaminationSchedule
+from apps.fee.models import StudentFee, StudentFeePayment, FeeInstallment
 from apps.ptm.models import ParentTeacherMeeting
 from apps.school.models.school import AcademicYear, Staff, Student, SchoolBanner, StaffDocument, Grade, SchoolDocument, \
     Section
@@ -32,6 +33,7 @@ from shared.helpers import get_user_permissions
 from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse
 from shared.permissions import HasPermission
+from shared.utils.calendar import filter_events_in_range, get_term_working_days
 from shared.utils.logger import application_logger
 
 # =====================================================================
@@ -2894,4 +2896,468 @@ class SchoolManagementDashboardAPIView(APIView):
         return CustomResponse.successResponse(
             data=data,
             description="School management dashboard fetched successfully.",
+        )
+
+
+
+CALENDAR_TZ = ZoneInfo("Asia/Kolkata")
+MAX_CALENDAR_RANGE_DAYS = 62          # a month view with leading/trailing days
+UPCOMING_ACTIVITIES_LIMIT = 5
+
+# Which module an item comes from (legend colours in the design)
+SOURCE_SCHOOL = "SCHOOL_MANAGEMENT"
+SOURCE_HOMEWORK = "HOMEWORK"
+SOURCE_EXAMINATION = "EXAMINATION"
+SOURCE_FEE = "FEE"
+
+EVENT_TYPE_SOURCE = {
+    "HOMEWORK": SOURCE_HOMEWORK,
+    "ASSIGNMENT": SOURCE_HOMEWORK,
+    "EXAM": SOURCE_EXAMINATION,
+    "FEE": SOURCE_FEE,
+}
+
+
+def calendar_today():
+    return timezone.now().astimezone(CALENDAR_TZ).date()
+
+
+def resolve_academic_year(school, academic_year_id, today):
+    if academic_year_id:
+        return AcademicYear.objects.filter(id=parse_uuid(academic_year_id), school=school).first()
+
+    years = AcademicYear.objects.filter(school=school)
+    return (
+        years.filter(start_date__lte=today, end_date__gte=today).order_by("-start_date").first()
+        or years.order_by("-start_date").first()
+    )
+
+
+def year_calendars(school, academic_year, branch_id=None):
+    """
+    One ACTIVE calendar per term: the branch calendar when it exists,
+    otherwise the school-wide one.
+    """
+    calendars = (
+        AcademicCalendar.objects
+        .filter(school=school, academic_year=academic_year, status=AcademicCalendar.Status.ACTIVE)
+        .filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+        .select_related("term")
+        .order_by("term__start_date", F("branch_id").asc(nulls_last=True))
+    )
+
+    per_term = {}
+    for calendar in calendars:
+        per_term.setdefault(calendar.term_id, calendar)   # first = branch-specific if any
+    return list(per_term.values())
+
+
+def year_working_days(calendars):
+    """Sum of get_term_working_days() over the year's terms."""
+    totals = {"working_days": 0, "holiday_days": 0, "weekend_days": 0, "total_days": 0}
+    terms = []
+
+    for calendar in calendars:
+        result = get_term_working_days(calendar)
+        for key in totals:
+            totals[key] += result[key]
+        terms.append({
+            "term_id": str(calendar.term_id),
+            "term_name": calendar.term.name,
+            "calendar_id": str(calendar.id),
+            "start_date": calendar.term.start_date,
+            "end_date": calendar.term.end_date,
+            "working_days": result["working_days"],
+            "holiday_days": result["holiday_days"],
+        })
+
+    return totals, terms
+
+
+def current_term_day(calendars, today):
+    """'Term 2 · Day 58 of 182' -> working day number of today in its term."""
+    for calendar in calendars:
+        term = calendar.term
+        if term.start_date <= today <= term.end_date:
+            total = get_term_working_days(calendar)["working_days"]
+            so_far = get_term_working_days(calendar, to_date=today)["working_days"]
+            return {
+                "term_id": str(term.id),
+                "term_name": term.name,
+                "day_number": so_far,          # includes today if it is a working day
+                "total_working_days": total,
+            }
+    return None
+
+
+# ---------------------------------------------------------------------
+# Synchronised items from all modules, for a date range
+# ---------------------------------------------------------------------
+def _time_label(value):
+    return value.strftime("%H:%M") if value else None
+
+
+def collect_calendar_items(school, start, end, branch_id=None):
+    items = []
+
+    # ---------- 1. Calendar events (holidays, events, PTM, homework sync ...) ----------
+    events = filter_events_in_range(
+        CalendarEvent.objects.filter(school=school, status=CalendarEvent.Status.ACTIVE),
+        start,
+        end,
+    ).select_related("calendar")
+
+    if branch_id:
+        events = events.filter(Q(calendar__branch_id=branch_id) | Q(calendar__branch__isnull=True) | Q(calendar__isnull=True))
+
+    events = list(events)
+
+    # homework details (class / section) for HOMEWORK events, one query
+    homework_ids = [e.reference_id for e in events if e.event_type == "HOMEWORK" and e.reference_id]
+    homework_info = {}
+    if homework_ids:
+        for homework in (
+            Homework.objects.filter(id__in=homework_ids)
+            .select_related("grade", "subject")
+            .prefetch_related("homework_sections__section")
+        ):
+            sections = ", ".join(hs.section.name for hs in homework.homework_sections.all())
+            homework_info[homework.id] = (
+                f"{homework.grade.name}-{sections}" if sections else homework.grade.name
+            )
+
+    exam_event_refs = set()
+
+    for event in events:
+        if event.event_type == "EXAM" and event.reference_id:
+            exam_event_refs.add(event.reference_id)
+
+        subtitle = homework_info.get(event.reference_id) if event.event_type == "HOMEWORK" else None
+
+        items.append({
+            "id": f"event:{event.id}",
+            "source": EVENT_TYPE_SOURCE.get(event.event_type, SOURCE_SCHOOL),
+            "type": event.event_type,
+            "title": event.title,
+            "subtitle": subtitle,
+            "date": event.event_date,
+            "end_date": event.end_date,
+            "start_time": _time_label(event.start_time),
+            "end_time": _time_label(event.end_time),
+            "is_all_day": event.is_all_day or not event.start_time,
+            "is_holiday": event.event_type == "HOLIDAY",
+            "reference_id": str(event.reference_id) if event.reference_id else None,
+        })
+
+    # ---------- 2. Exam papers (exams are not synced to calendar events yet) ----------
+    schedules = (
+        ExaminationSchedule.objects
+        .filter(examination__school=school, exam_date__range=(start, end))
+        .exclude(examination__status=Examination.Status.CANCELLED)
+        .select_related("examination", "grade")
+    )
+    if branch_id:
+        schedules = schedules.filter(Q(examination__branch_id=branch_id) | Q(examination__branch__isnull=True))
+
+    exam_days = {}
+    for schedule in schedules:
+        if schedule.examination_id in exam_event_refs:
+            continue      # already on the calendar as an EXAM event
+        key = (schedule.examination_id, schedule.exam_date)
+        entry = exam_days.setdefault(key, {"exam": schedule.examination, "grades": [], "start": schedule.start_time})
+        if schedule.grade.name not in entry["grades"]:
+            entry["grades"].append(schedule.grade.name)
+        entry["start"] = min(entry["start"], schedule.start_time)
+
+    for (exam_id, exam_date), entry in exam_days.items():
+        items.append({
+            "id": f"exam:{exam_id}:{exam_date}",
+            "source": SOURCE_EXAMINATION,
+            "type": "EXAM",
+            "title": entry["exam"].name,
+            "subtitle": ", ".join(entry["grades"]),
+            "date": exam_date,
+            "end_date": None,
+            "start_time": _time_label(entry["start"]),
+            "end_time": None,
+            "is_all_day": False,
+            "is_holiday": False,
+            "reference_id": str(exam_id),
+        })
+
+    # ---------- 3. Fee due dates ----------
+    installments = (
+        FeeInstallment.objects
+        .filter(collection_plan__school=school, collection_plan__is_active=True, due_date__range=(start, end))
+        .select_related("collection_plan")
+    )
+    fee_days = {}
+    for installment in installments:
+        fee_days.setdefault(installment.due_date, []).append(installment.name)
+
+    for due_date, names in fee_days.items():
+        items.append({
+            "id": f"fee:{due_date}",
+            "source": SOURCE_FEE,
+            "type": "FEE",
+            "title": "Fees due",
+            "subtitle": ", ".join(sorted(set(names))),
+            "date": due_date,
+            "end_date": None,
+            "start_time": None,
+            "end_time": None,
+            "is_all_day": True,
+            "is_holiday": False,
+            "reference_id": None,
+        })
+
+    items.sort(key=lambda item: (item["date"], item["start_time"] or "", item["title"]))
+    return items
+
+
+def items_on(items, day):
+    return [
+        item for item in items
+        if item["date"] <= day <= (item["end_date"] or item["date"])
+    ]
+
+
+def year_counts(school, academic_year, today, branch_id=None):
+    upcoming_events = filter_events_in_range(
+        CalendarEvent.objects.filter(school=school, status=CalendarEvent.Status.ACTIVE)
+        .exclude(event_type__in=["HOLIDAY", "HOMEWORK", "ASSIGNMENT"]),
+        today,
+        academic_year.end_date,
+    )
+    examinations = Examination.objects.filter(
+        school=school, academic_year=academic_year,
+    ).exclude(status=Examination.Status.CANCELLED)
+
+    if branch_id:
+        examinations = examinations.filter(Q(branch_id=branch_id) | Q(branch__isnull=True))
+
+    return {
+        "upcoming_events": upcoming_events.count(),
+        "examinations": examinations.count(),
+    }
+
+
+def parse_range(params, today):
+    """start / end query params (YYYY-MM-DD); default = current month."""
+    start = parse_date(params.get("start") or "") if params.get("start") else today.replace(day=1)
+    if params.get("end"):
+        end = parse_date(params.get("end"))
+    else:
+        next_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
+        end = next_month - timedelta(days=1)
+    return start, end
+
+
+# =====================================================================
+# 1. Backoffice: Academic Calendar
+# =====================================================================
+class AcademicCalendarDashboardAPIView(APIView):
+    """
+    GET calendar/dashboard
+        ?academic_year_id=   default current year
+        &term_id=            optional (adds that term's numbers)
+        &start=2026-08-30&end=2026-10-03   visible range (month/week/day/agenda)
+        &selected_date=2026-09-15          right panel, default today
+    Header X-Branch-Id optional.
+    """
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "academic_calendar.view"
+
+    def get(self, request):
+        school = request.school
+        params = request.query_params
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        today = calendar_today()
+        branch_id = parse_uuid(request.headers.get("X-Branch-Id"))
+
+        academic_year = resolve_academic_year(school, params.get("academic_year_id"), today)
+        if academic_year is None:
+            return CustomResponse.errorResponse(description="Academic year not found.")
+
+        start, end = parse_range(params, today)
+        if start is None or end is None:
+            return CustomResponse.errorResponse(description="Invalid start / end. Use YYYY-MM-DD.")
+        if start > end:
+            return CustomResponse.errorResponse(description="start cannot be after end.")
+        if (end - start).days > MAX_CALENDAR_RANGE_DAYS:
+            return CustomResponse.errorResponse(
+                description=f"Date range can be at most {MAX_CALENDAR_RANGE_DAYS} days."
+            )
+
+        selected_date = parse_date(params.get("selected_date") or "") or today
+
+        try:
+            calendars = year_calendars(school, academic_year, branch_id)
+            totals, terms = year_working_days(calendars)
+            counts = year_counts(school, academic_year, today, branch_id)
+
+            selected_term = None
+            if params.get("term_id"):
+                term_uuid = parse_uuid(params.get("term_id"))
+                selected_term = next((t for t in terms if t["term_id"] == str(term_uuid)), None)
+                if selected_term is None:
+                    return CustomResponse.errorResponse(
+                        description="Term not found or has no active calendar."
+                    )
+
+            # visible range + the selected day + upcoming list in one fetch
+            fetch_start = min(start, selected_date, today)
+            fetch_end = max(end, selected_date, today + timedelta(days=30))
+            all_items = collect_calendar_items(school, fetch_start, fetch_end, branch_id)
+
+            visible = [i for i in all_items if i["date"] <= end and (i["end_date"] or i["date"]) >= start]
+            upcoming = [
+                i for i in all_items
+                if i["date"] >= today and not i["is_holiday"] and i["source"] != SOURCE_FEE
+            ][:UPCOMING_ACTIVITIES_LIMIT]
+
+            data = {
+                "today": today,
+                "academic_year": {
+                    "id": str(academic_year.id),
+                    "name": academic_year.name,
+                    "start_date": academic_year.start_date,
+                    "end_date": academic_year.end_date,
+                },
+                "cards": {
+                    "working_days": totals["working_days"],
+                    "holidays": totals["holiday_days"],
+                    "upcoming_events": counts["upcoming_events"],
+                    "examinations": counts["examinations"],
+                },
+                "terms": terms,                       # Term dropdown + per-term numbers
+                "selected_term": selected_term,
+                "range": {"start": start, "end": end},
+                "items": visible,                     # calendar grid / agenda
+                "selected_date": {
+                    "date": selected_date,
+                    "items": items_on(all_items, selected_date),
+                },
+                "upcoming_activities": upcoming,
+                "sources": [SOURCE_SCHOOL, SOURCE_HOMEWORK, SOURCE_EXAMINATION, SOURCE_FEE],
+            }
+
+        except Exception:
+            application_logger.exception(
+                "calendar_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(description="Unable to fetch calendar dashboard.")
+
+        application_logger.info(
+            "calendar_dashboard_fetched",
+            school_id=str(school.id),
+            academic_year_id=str(academic_year.id),
+            range_start=str(start),
+            range_end=str(end),
+            items=len(visible),
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Calendar dashboard fetched successfully.",
+        )
+
+
+# =====================================================================
+# 2. Principal app: Calendar
+# =====================================================================
+class PrincipalCalendarDashboardAPIView(APIView):
+    """
+    GET dashboard/principal/calendar
+    Header X-Branch-Id optional.
+    """
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "academic_calendar.view"
+
+    def get(self, request):
+        school = request.school
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        today = calendar_today()
+        branch_id = parse_uuid(request.headers.get("X-Branch-Id"))
+
+        academic_year = resolve_academic_year(school, None, today)
+        if academic_year is None:
+            return CustomResponse.errorResponse(description="Academic year not found.")
+
+        week_start = today - timedelta(days=today.weekday())        # Monday
+        week_end = week_start + timedelta(days=6)
+
+        try:
+            calendars = year_calendars(school, academic_year, branch_id)
+            totals, _ = year_working_days(calendars)
+            counts = year_counts(school, academic_year, today, branch_id)
+
+            week_items = collect_calendar_items(school, week_start, week_end, branch_id)
+            today_items = items_on(week_items, today)
+
+            # Draft items waiting to be published in the source modules
+            draft_homework = Homework.objects.filter(
+                school=school,
+                academic_year=academic_year,
+                status=Homework.Status.DRAFT,
+            ).count()
+            draft_exams = Examination.objects.filter(
+                school=school,
+                academic_year=academic_year,
+                status=Examination.Status.DRAFT,
+            ).count()
+
+            data = {
+                "header": {
+                    "date": today,
+                    "term": current_term_day(calendars, today),   # "Term 2 · Day 58 of 182"
+                    "events_today": len(today_items),
+                    "events_this_week": len(week_items),
+                    "draft_updates": draft_homework + draft_exams,
+                },
+                "academic_year": {"id": str(academic_year.id), "name": academic_year.name},
+                "cards": {
+                    "working_days": totals["working_days"],
+                    "holidays": totals["holiday_days"],
+                    "upcoming_events": counts["upcoming_events"],
+                    "examinations": counts["examinations"],
+                },
+                "today_items": today_items,
+                "publishing_status": {
+                    "draft_homework": draft_homework,
+                    "draft_examinations": draft_exams,
+                    "total_drafts": draft_homework + draft_exams,
+                },
+                "view_only": True,
+            }
+
+        except Exception:
+            application_logger.exception(
+                "principal_calendar_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(description="Unable to fetch calendar.")
+
+        application_logger.info(
+            "principal_calendar_dashboard_fetched",
+            school_id=str(school.id),
+            events_today=data["header"]["events_today"],
+            requested_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            data=data,
+            description="Calendar fetched successfully.",
         )

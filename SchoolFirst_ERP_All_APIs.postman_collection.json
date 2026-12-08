@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "77b4af9a-65b5-44ce-a1a4-b767201cdc35",
+    "_postman_id": "3aa3ee9e-ac18-43a0-9147-e3ba272b00c2",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9547,6 +9547,80 @@
               ]
             },
             "description": "View: SchoolManagementDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: school.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Academic Calendar Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/calendar/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "calendar",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academicYearId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "term_id",
+                  "value": "{{termId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "selected_date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: AcademicCalendarDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: academic_calendar.view\nGET calendar/dashboard\n    ?academic_year_id=   default current year\n    &term_id=            optional (adds that term's numbers)\n    &start=2026-08-30&end=2026-10-03   visible range (month/week/day/agenda)\n    &selected_date=2026-09-15          right panel, default today\nHeader X-Branch-Id optional.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Principal Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/principal/calendar/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "principal",
+                "calendar",
+                "dashboard"
+              ]
+            },
+            "description": "View: PrincipalDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: dashboard.principal\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
