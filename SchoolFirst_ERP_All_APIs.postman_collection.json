@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "3f6be8ef-3ef6-4f1d-a1b5-ef1c2e9698a8",
+    "_postman_id": "77b4af9a-65b5-44ce-a1a4-b767201cdc35",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -19591,19 +19591,19 @@
               }
             ],
             "url": {
-              "raw": "{{baseUrl}}/backoffice/route-stop/:stop_id",
+              "raw": "{{baseUrl}}/backoffice/route-stop/:route_stop_id",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "backoffice",
                 "route-stop",
-                ":stop_id"
+                ":route_stop_id"
               ],
               "variable": [
                 {
-                  "key": "stop_id",
-                  "value": "{{stopId}}"
+                  "key": "route_stop_id",
+                  "value": "{{routeStopId}}"
                 }
               ]
             },
@@ -21912,6 +21912,11 @@
     },
     {
       "key": "routeId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "routeStopId",
       "value": "",
       "type": "string"
     },

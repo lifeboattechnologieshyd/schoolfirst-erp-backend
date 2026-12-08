@@ -512,7 +512,7 @@ urlpatterns = [
 
     path("route-stop",RouteStopListAPIView.as_view(),),
 
-    path("route-stop/<uuid:stop_id>",UpdateRouteStopAPIView.as_view(),),
+    path("route-stop/<uuid:route_stop_id>",UpdateRouteStopAPIView.as_view(),),
 
     path("vehicle/assignment/create",CreateVehicleAssignmentAPIView.as_view(),),
 
