@@ -70,6 +70,19 @@ class StudentAttendance(AuditModel):
         choices=AttendanceStatus.choices,
         default=AttendanceStatus.PRESENT,
     )
+    morning_status = models.CharField(
+        max_length=20,
+        choices=AttendanceStatus.choices,
+        null=True,
+        blank=True,
+    )
+
+    afternoon_status = models.CharField(
+        max_length=20,
+        choices=AttendanceStatus.choices,
+        null=True,
+        blank=True,
+    )
 
 
 
@@ -159,6 +172,19 @@ class StaffAttendance(AuditModel):
 
     attendance_date = models.DateField(
         default=timezone.localdate,
+    )
+    morning_status = models.CharField(
+        max_length=20,
+        choices=AttendanceStatus.choices,
+        null=True,
+        blank=True,
+    )
+
+    afternoon_status = models.CharField(
+        max_length=20,
+        choices=AttendanceStatus.choices,
+        null=True,
+        blank=True,
     )
 
     status = models.CharField(
