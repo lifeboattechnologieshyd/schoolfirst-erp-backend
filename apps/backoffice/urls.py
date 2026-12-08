@@ -920,7 +920,7 @@ urlpatterns = [
 
     path("calendar/dashboard",AcademicCalendarDashboardAPIView.as_view()),
 
-    path("principal/calendar/dashboard",PrincipalDashboardAPIView.as_view()),
+    path("dashboard/calendar/principal",PrincipalDashboardAPIView.as_view()),
 
 
     path("messaging/inbox", TeacherInboxAPIView.as_view(),),

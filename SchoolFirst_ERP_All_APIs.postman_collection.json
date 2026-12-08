@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "fb1c55f4-e84d-4f94-9618-b5bbcb9d16f9",
+    "_postman_id": "aefb33ea-601f-4ee1-b974-eccad79e1689",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9609,15 +9609,15 @@
               }
             ],
             "url": {
-              "raw": "{{baseUrl}}/backoffice/principal/calendar/dashboard",
+              "raw": "{{baseUrl}}/backoffice/dashboard/calendar/principal",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "backoffice",
-                "principal",
+                "dashboard",
                 "calendar",
-                "dashboard"
+                "principal"
               ]
             },
             "description": "View: PrincipalDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: dashboard.principal\nBody/query fields are read from the code; example values are placeholders."
