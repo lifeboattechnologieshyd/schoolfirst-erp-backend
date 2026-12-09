@@ -1036,6 +1036,8 @@ class CurriculumLessonListAPIView(APIView):
                     "thumbnail_image": lesson.thumbnail_image,
                     "estimated_duration": lesson.estimated_duration,
                     "total_pages": lesson.total_pages,
+                    "content_format":lesson.content_format,
+                    "pdf_url":lesson.pdf_url,
                     "serial_number": lesson.serial_number,
                     "status": lesson.status,
                     "is_active": lesson.is_active,
