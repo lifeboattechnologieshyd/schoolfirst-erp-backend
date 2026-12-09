@@ -3403,14 +3403,15 @@ class RouteStopListAPIView(APIView):
                 stops.append({
                     "route_stop_id": str(route_stop.id),
                     "id": str(stop.id),
+                    "stop_order": route_stop.stop_order,
                     "stop_name": stop.stop_name,
                     "stop_code": stop.stop_code,
                     "latitude": stop.latitude,
                     "longitude": stop.longitude,
                     "address": stop.address,
-                    "stop_type":stop.stop_type,
-                    "pickup_time":stop.pickup_time,
-                    "drop_time":stop.drop_time,
+                    "stop_type": stop.stop_type,
+                    "pickup_time": route_stop.pickup_time,
+                    "drop_time": route_stop.drop_time,
                 })
 
             data = {

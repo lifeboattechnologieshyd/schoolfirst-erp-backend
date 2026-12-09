@@ -282,6 +282,9 @@ class StudentBusAPIView(APIView):
                 )
                 .order_by("stop_order")
             )
+            route_stop_by_stop = {rs.stop_id: rs for rs in route_stops}
+
+
 
             route_stops_data = []
 
@@ -302,6 +305,8 @@ class StudentBusAPIView(APIView):
                         "address": route_stop.stop.address,
                         "latitude": route_stop.stop.latitude,
                         "longitude": route_stop.stop.longitude,
+                        # "pickup_time": route_stop.pickup_time,
+                        # "drop_time": route_stop.drop_time,
                         "pickup_time": route_stop.pickup_time,
                         "drop_time": route_stop.drop_time,
                         "distance_from_previous_stop": (
@@ -329,6 +334,9 @@ class StudentBusAPIView(APIView):
 
             pickup_stop = student_transport.pickup_stop
             drop_stop = student_transport.drop_stop
+
+            pickup_route_stop = route_stop_by_stop.get(pickup_stop.id) if pickup_stop else None
+            drop_route_stop = route_stop_by_stop.get(drop_stop.id) if drop_stop else None
 
             # =========================================================
             # FINAL LOG
@@ -486,9 +494,14 @@ class StudentBusAPIView(APIView):
                             if pickup_stop
                             else None
                         ),
+                        # "pickup_time": (
+                        #     pickup_stop.pickup_time
+                        #     if pickup_stop
+                        #     else None
+                        # ),
                         "pickup_time": (
-                            pickup_stop.pickup_time
-                            if pickup_stop
+                            pickup_route_stop.pickup_time
+                            if pickup_route_stop
                             else None
                         ),
                     },
@@ -529,9 +542,15 @@ class StudentBusAPIView(APIView):
                             if drop_stop
                             else None
                         ),
+                        # "drop_time": (
+                        #     drop_stop.drop_time
+                        #     if drop_stop
+                        #     else None
+                        # ),
+
                         "drop_time": (
-                            drop_stop.drop_time
-                            if drop_stop
+                            drop_route_stop.drop_time
+                            if drop_route_stop
                             else None
                         ),
                     },
