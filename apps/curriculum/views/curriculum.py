@@ -261,7 +261,9 @@ class CurriculumLessonListAPIView(APIView):
                     "thumbnail_image": lesson.thumbnail_image,
                     "estimated_duration": lesson.estimated_duration,
                     "total_pages": lesson.total_pages,
-                    "serial_number": lesson.serial_number
+                    "serial_number": lesson.serial_number,
+                    "content_format": lesson.content_format,
+                    "pdf_url": lesson.pdf_url,
                 })
 
             return CustomResponse.successResponse(
@@ -344,7 +346,9 @@ class CurriculumLessonDetailAPIView(APIView):
                 "thumbnail_image": lesson.thumbnail_image,
                 "estimated_duration": lesson.estimated_duration,
                 "total_pages": lesson.total_pages,
-                "pages": pages_data
+                "pages": pages_data,
+                "content_format": lesson.content_format,
+                "pdf_url": lesson.pdf_url,
             }
 
             return CustomResponse.successResponse(

@@ -927,7 +927,54 @@ class CurriculumSubjectDeleteAPIView(APIView):
                 description="Unable to delete subject."
             )
 
+def validate_lesson_content(content_format, pdf_url, page_count=0, total_pages=None):
+    """
+    Returns (cleaned_dict, error). cleaned_dict holds content_format,
+    pdf_url and total_pages to save.
 
+    PDF lesson  : pdf_url required; can't switch while it still has pages.
+    PAGES lesson: pdf_url cleared; total_pages = real page count.
+    """
+    if content_format not in CurriculumLesson.ContentFormat.values:
+        return None, "Invalid content_format. Use PAGES or PDF."
+
+    if content_format == CurriculumLesson.ContentFormat.PDF:
+        pdf_url = (pdf_url or "").strip()
+
+        if not pdf_url:
+            return None, "pdf_url is required for a PDF lesson."
+
+        if len(pdf_url) > 500:
+            return None, "pdf_url can be at most 500 characters."
+
+        if not pdf_url.lower().split("?")[0].endswith(".pdf"):
+            return None, "pdf_url must point to a .pdf file."
+
+        if page_count:
+            return None, (
+                "This lesson has pages. Delete its pages before changing it to a PDF lesson."
+            )
+
+        try:
+            pdf_pages = int(total_pages or 0)
+        except (TypeError, ValueError):
+            return None, "total_pages must be a number."
+
+        if pdf_pages < 0:
+            return None, "total_pages cannot be negative."
+
+        return {"content_format": content_format, "pdf_url": pdf_url, "total_pages": pdf_pages}, None
+
+    # PAGES
+    return {"content_format": content_format, "pdf_url": None, "total_pages": page_count}, None
+
+
+def lesson_content_data(lesson):
+    """Extra keys for every lesson response."""
+    return {
+        "content_format": lesson.content_format,
+        "pdf_url": lesson.pdf_url,
+    }
 
 class CurriculumLessonListAPIView(APIView):
 
@@ -948,6 +995,9 @@ class CurriculumLessonListAPIView(APIView):
             grade_id = request.query_params.get("grade_id")
             status = request.query_params.get("status")
             search = request.query_params.get("search")
+            content_format = request.query_params.get("content_format")
+            if content_format:
+                queryset = queryset.filter(content_format=content_format)
 
             if subject_id:
                 queryset = queryset.filter(
@@ -1047,6 +1097,15 @@ class CurriculumLessonCreateAPIView(APIView):
                 return CustomResponse.errorResponse(
                     description="Grade not found."
                 )
+            content, error = validate_lesson_content(
+                data.get("content_format") or CurriculumLesson.ContentFormat.PAGES,
+                data.get("pdf_url"),
+                page_count=0,
+                total_pages=data.get("total_pages"),
+            )
+
+            if error:
+                return CustomResponse.errorResponse(description=error)
 
             lesson = CurriculumLesson.objects.create(
                 subject=subject,
@@ -1055,7 +1114,9 @@ class CurriculumLessonCreateAPIView(APIView):
                 description=data.get("description"),
                 thumbnail_image=data.get("thumbnail_image"),
                 estimated_duration=data.get("estimated_duration", 0),
-                total_pages=0,
+                content_format=content["content_format"],
+                pdf_url=content["pdf_url"],
+                total_pages=content["total_pages"],
                 serial_number=data.get("serial_number", 1),
                 status=data.get("status", "DRAFT"),
                 is_active=data.get("is_active", True)
@@ -1158,6 +1219,25 @@ class CurriculumLessonUpdateAPIView(APIView):
                         field,
                         data.get(field)
                     )
+            if any(field in data for field in ("content_format", "pdf_url", "total_pages")):
+                page_count = CurriculumLessonPage.objects.filter(
+                    lesson=lesson,
+                    is_deleted=False,
+                ).count()
+
+                content, error = validate_lesson_content(
+                    data.get("content_format", lesson.content_format),
+                    data.get("pdf_url", lesson.pdf_url),
+                    page_count=page_count,
+                    total_pages=data.get("total_pages", lesson.total_pages),
+                )
+
+                if error:
+                    return CustomResponse.errorResponse(description=error)
+
+                lesson.content_format = content["content_format"]
+                lesson.pdf_url = content["pdf_url"]
+                lesson.total_pages = content["total_pages"]
 
             lesson.save()
 
@@ -1283,6 +1363,12 @@ class CurriculumLessonPageCreateAPIView(APIView):
             if not lesson:
                 return CustomResponse.errorResponse(
                     description="Lesson not found."
+                )
+            if lesson.content_format == CurriculumLesson.ContentFormat.PDF:
+                return CustomResponse.errorResponse(
+                    description=(
+                        "This is a PDF lesson. Pages can only be added to a PAGES lesson."
+                    )
                 )
 
             error = validate_required_fields(
