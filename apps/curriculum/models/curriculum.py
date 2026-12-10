@@ -153,6 +153,10 @@ class CurriculumLesson(AuditModel):
         PUBLISHED = "PUBLISHED", "Published"
         ARCHIVED = "ARCHIVED", "Archived"
 
+    class ContentFormat(models.TextChoices):
+        PAGES = "PAGES", "Pages"
+        PDF = "PDF", "PDF"
+
     id = models.UUIDField(
         primary_key=True,
         default=uuid.uuid4,
@@ -190,6 +194,16 @@ class CurriculumLesson(AuditModel):
     )
 
     total_pages = models.PositiveIntegerField(default=0)
+    content_format = models.CharField(
+        max_length=10,
+        choices=ContentFormat.choices,
+        default=ContentFormat.PAGES,
+    )
+    pdf_url = models.CharField(
+        max_length=500,
+        null=True,
+        blank=True,
+    )
 
     serial_number = models.PositiveIntegerField(default=1)
 

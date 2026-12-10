@@ -13,9 +13,11 @@ from rest_framework.views import APIView
 
 from apps.attendance.models import StudentAttendance, StaffAttendance, Leave, LeaveDay
 from apps.school.models.school import Grade, Section, Student, Staff, Branch, AcademicYear
+from shared.helpers.attendance_sessions import SESSION_FIELD, apply_attendance, SESSION_STATUSES
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
 from shared.utils.logger import application_logger
+
 
 
 class BulkMarkStudentAttendanceAPIView(APIView):
@@ -29,6 +31,7 @@ class BulkMarkStudentAttendanceAPIView(APIView):
         section_id = request.data.get("section_id")
         attendance_date_input = request.data.get("attendance_date")
         students_data = request.data.get("students")
+        session = request.data.get("session") or None
 
         application_logger.info(
             "bulk_student_attendance_requested",
@@ -37,11 +40,15 @@ class BulkMarkStudentAttendanceAPIView(APIView):
             grade_id=grade_id,
             section_id=section_id,
             attendance_date=attendance_date_input,
+            session=session,
         )
 
         if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        if session and session not in SESSION_FIELD:
             return CustomResponse.errorResponse(
-                description="School not found."
+                description="Invalid session. Use MORNING or AFTERNOON."
             )
 
         staff = Staff.objects.filter(
@@ -64,22 +71,16 @@ class BulkMarkStudentAttendanceAPIView(APIView):
 
         for field, value in required_fields.items():
             if value is None or value == "":
-                return CustomResponse.errorResponse(
-                    description=f"{field} is required."
-                )
+                return CustomResponse.errorResponse(description=f"{field} is required.")
 
         if not isinstance(students_data, list) or not students_data:
-            return CustomResponse.errorResponse(
-                description="Students must be a non-empty list."
-            )
+            return CustomResponse.errorResponse(description="Students must be a non-empty list.")
 
         try:
             grade_uuid = uuid.UUID(str(grade_id))
             section_uuid = uuid.UUID(str(section_id))
         except (ValueError, TypeError, AttributeError):
-            return CustomResponse.errorResponse(
-                description="Invalid grade or section ID."
-            )
+            return CustomResponse.errorResponse(description="Invalid grade or section ID.")
 
         attendance_date = parse_date(str(attendance_date_input))
 
@@ -88,39 +89,30 @@ class BulkMarkStudentAttendanceAPIView(APIView):
                 description="Invalid attendance date. Use YYYY-MM-DD."
             )
 
-        if attendance_date > timezone.localdate():
+        if attendance_date > timezone.now().astimezone(SCHOOL_TIME_ZONE).date():
             return CustomResponse.errorResponse(
                 description="Attendance date cannot be in the future."
             )
 
-        grade = Grade.objects.filter(
-            id=grade_uuid,
-            school=school,
-        ).first()
+        grade = Grade.objects.filter(id=grade_uuid, school=school).first()
 
         if grade is None:
-            return CustomResponse.errorResponse(
-                description="Grade not found."
-            )
+            return CustomResponse.errorResponse(description="Grade not found.")
 
-        section = Section.objects.filter(
-            id=section_uuid,
-        ).first()
+        section = Section.objects.filter(id=section_uuid).first()
 
         if section is None:
-            return CustomResponse.errorResponse(
-                description="Section not found."
-            )
+            return CustomResponse.errorResponse(description="Section not found.")
 
-        # Validate the selected section belongs to the selected grade.
-        # Adjust these fields if your Section model uses another relationship.
-        if (
-            hasattr(section, "grade_id")
-            and section.grade_id != grade.id
-        ):
+        if hasattr(section, "grade_id") and section.grade_id != grade.id:
             return CustomResponse.errorResponse(
                 description="Section does not belong to the selected grade."
             )
+
+        # A half can be PRESENT / ABSENT / LATE / LEAVE; full day also HALF_DAY
+        allowed_statuses = (
+            SESSION_STATUSES if session else set(StudentAttendance.AttendanceStatus.values)
+        )
 
         validated_students = []
         seen_student_ids = set()
@@ -139,9 +131,12 @@ class BulkMarkStudentAttendanceAPIView(APIView):
                     description=f"Student ID is required at index {index}."
                 )
 
-            if status not in StudentAttendance.AttendanceStatus.values:
+            if status not in allowed_statuses:
                 return CustomResponse.errorResponse(
-                    description=f"Invalid attendance status at index {index}."
+                    description=(
+                        f"Invalid attendance status at index {index}. "
+                        f"Use {', '.join(sorted(allowed_statuses))}."
+                    )
                 )
 
             try:
@@ -164,19 +159,11 @@ class BulkMarkStudentAttendanceAPIView(APIView):
                 "remarks": item.get("remarks"),
             })
 
-        student_ids = [
-            item["student_id"]
-            for item in validated_students
-        ]
-
-        students = Student.objects.filter(
-            id__in=student_ids,
-            school=school,
-        )
+        student_ids = [item["student_id"] for item in validated_students]
 
         students_by_id = {
             student.id: student
-            for student in students
+            for student in Student.objects.filter(id__in=student_ids, school=school)
         }
 
         if len(students_by_id) != len(student_ids):
@@ -189,43 +176,43 @@ class BulkMarkStudentAttendanceAPIView(APIView):
 
             if student.section_id != section.id:
                 return CustomResponse.errorResponse(
-                    description=(
-                        f"Student {student.id} does not belong "
-                        "to the selected section."
-                    )
+                    description=f"Student {student.id} does not belong to the selected section."
                 )
 
-            if (
-                hasattr(student, "grade_id")
-                and student.grade_id != grade.id
-            ):
+            if hasattr(student, "grade_id") and student.grade_id != grade.id:
                 return CustomResponse.errorResponse(
-                    description=(
-                        f"Student {student.id} does not belong "
-                        "to the selected grade."
-                    )
+                    description=f"Student {student.id} does not belong to the selected grade."
                 )
 
-        updated_attendance_count = 0
+        created_count = 0
+        updated_count = 0
         final_statuses = []
 
         try:
             with transaction.atomic():
 
-                # Find approved leave for the exact attendance date.
-                # Do not use start_date/end_date because leave dates
-                # may be nonconsecutive.
-                approved_leave_days = LeaveDay.objects.filter(
-                    leave__school=school,
-                    leave__applicant_type=Leave.ApplicantType.STUDENT,
-                    leave__student_id__in=student_ids,
-                    leave__status=Leave.LeaveStatus.APPROVED,
-                    leave_date=attendance_date,
-                ).select_related("leave")
-
+                # Approved leave for the exact date (leave dates may be
+                # non-consecutive, so use LeaveDay, not start/end dates).
                 leave_by_student = {
                     leave_day.leave.student_id: leave_day
-                    for leave_day in approved_leave_days
+                    for leave_day in LeaveDay.objects.filter(
+                        leave__school=school,
+                        leave__applicant_type=Leave.ApplicantType.STUDENT,
+                        leave__student_id__in=student_ids,
+                        leave__status=Leave.LeaveStatus.APPROVED,
+                        leave_date=attendance_date,
+                    ).select_related("leave")
+                }
+
+                # Lock today's rows of these students so a morning and an
+                # afternoon save cannot overwrite each other.
+                existing_by_student = {
+                    row.student_id: row
+                    for row in StudentAttendance.objects.select_for_update().filter(
+                        school=school,
+                        student_id__in=student_ids,
+                        attendance_date=attendance_date,
+                    )
                 }
 
                 for item in validated_students:
@@ -233,41 +220,40 @@ class BulkMarkStudentAttendanceAPIView(APIView):
                     attendance_status = item["status"]
                     remarks = item["remarks"]
 
-                    approved_leave_day = leave_by_student.get(student_id)
+                    leave_day = leave_by_student.get(student_id)
 
-                    # Approved full-day leave takes precedence over
-                    # the attendance status submitted by the frontend.
-                    if (
-                        approved_leave_day
-                        and approved_leave_day.duration
-                        == LeaveDay.Duration.FULL_DAY
-                    ):
-                        attendance_status = (
-                            StudentAttendance.AttendanceStatus.LEAVE
-                        )
+                    # Approved full-day leave takes precedence
+                    if leave_day and leave_day.duration == LeaveDay.Duration.FULL_DAY:
+                        attendance_status = StudentAttendance.AttendanceStatus.LEAVE
 
-                    # For approved half-day leave, preserve the submitted
-                    # attendance status. LeaveDay records the partial leave.
-                    attendance, created = (
-                        StudentAttendance.objects.update_or_create(
+                    attendance = existing_by_student.get(student_id)
+                    created = attendance is None
+
+                    if created:
+                        attendance = StudentAttendance(
                             school=school,
                             student_id=student_id,
                             attendance_date=attendance_date,
-                            defaults={
-                                "branch": staff.branch,
-                                "grade": grade,
-                                "section": section,
-                                "status": attendance_status,
-                                "remarks": remarks,
-                                "marked_by": staff,
-                            },
                         )
-                    )
+
+                    attendance.branch = staff.branch
+                    attendance.grade = grade
+                    attendance.section = section
+                    attendance.marked_by = staff
+
+                    # The second session sends no remarks -> keep the first one's
+                    if remarks is not None or created or not session:
+                        attendance.remarks = remarks
+
+                    apply_attendance(attendance, attendance_status, session)
+                    attendance.save()
 
                     final_statuses.append(attendance.status)
 
                     if created:
-                        updated_attendance_count += 1
+                        created_count += 1
+                    else:
+                        updated_count += 1
 
         except Exception:
             application_logger.exception(
@@ -276,11 +262,9 @@ class BulkMarkStudentAttendanceAPIView(APIView):
                 grade_id=str(grade.id),
                 section_id=str(section.id),
                 attendance_date=str(attendance_date),
+                session=session,
             )
-
-            return CustomResponse.errorResponse(
-                description="Failed to save student attendance."
-            )
+            return CustomResponse.errorResponse(description="Failed to save student attendance.")
 
         attendance_summary = {
             status: final_statuses.count(status)
@@ -294,8 +278,10 @@ class BulkMarkStudentAttendanceAPIView(APIView):
             grade_id=str(grade.id),
             section_id=str(section.id),
             attendance_date=str(attendance_date),
+            session=session,
             total_students=len(validated_students),
-            created_attendance_count=updated_attendance_count,
+            created_attendance_count=created_count,
+            updated_attendance_count=updated_count,
         )
 
         return CustomResponse.successResponse(
@@ -304,13 +290,12 @@ class BulkMarkStudentAttendanceAPIView(APIView):
                 "grade_id": str(grade.id),
                 "section_id": str(section.id),
                 "attendance_date": str(attendance_date),
-                "marked_by": {
-                    "id": str(staff.id),
-                    "name": staff.name,
-                },
+                "session": session,
+                "marked_by": {"id": str(staff.id), "name": staff.name},
                 "total_students": len(validated_students),
-                "created_attendance_count": updated_attendance_count,
-                "attendance_summary": attendance_summary,
+                "created_attendance_count": created_count,
+                "updated_attendance_count": updated_count,
+                "attendance_summary": attendance_summary,   # day status after this save
             },
         )
 
@@ -589,26 +574,28 @@ class StudentAttendanceListAPIView(APIView):
         )
 
 class UpdateStudentAttendanceAPIView(APIView):
+    """
+    PUT student-attendance/<attendance_id>
+      { "status": "...", "remarks": "..." }                     full day (as before)
+      { "morning_status": "...", "afternoon_status": "..." }     one or both halves
+    """
+
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_attendance.update"
+
+    ALLOWED_FIELDS = {"status", "remarks", "morning_status", "afternoon_status"}
 
     def put(self, request, attendance_id):
         school = request.school
 
         if school is None:
-            return CustomResponse.errorResponse(
-                description="School not found."
-            )
+            return CustomResponse.errorResponse(description="School not found.")
 
-        # Validate attendance ID
         try:
             attendance_uuid = uuid.UUID(str(attendance_id))
         except (ValueError, TypeError, AttributeError):
-            return CustomResponse.errorResponse(
-                description="Invalid attendance ID."
-            )
+            return CustomResponse.errorResponse(description="Invalid attendance ID.")
 
-        # Get authenticated staff
         staff = Staff.objects.filter(
             user=request.user,
             school=school,
@@ -620,80 +607,87 @@ class UpdateStudentAttendanceAPIView(APIView):
                 description="Active staff record not found for this user."
             )
 
-        # Validate request fields
-        allowed_fields = {"status", "remarks"}
-        invalid_fields = set(request.data.keys()) - allowed_fields
-
-        if invalid_fields:
-            return CustomResponse.errorResponse(
-                description=(
-                    f"Fields cannot be updated: "
-                    f"{', '.join(sorted(invalid_fields))}."
-                )
-            )
-
         if not request.data:
             return CustomResponse.errorResponse(
                 description="At least one field is required to update."
             )
 
+        invalid_fields = set(request.data.keys()) - self.ALLOWED_FIELDS
+
+        if invalid_fields:
+            return CustomResponse.errorResponse(
+                description=f"Fields cannot be updated: {', '.join(sorted(invalid_fields))}."
+            )
+
+        sent_halves = [
+            (session, field) for session, field in SESSION_FIELD.items()
+            if field in request.data
+        ]
+
+        if "status" in request.data and sent_halves:
+            return CustomResponse.errorResponse(
+                description="Send either status or morning_status / afternoon_status, not both."
+            )
+
+        if (
+            "status" in request.data
+            and request.data.get("status") not in StudentAttendance.AttendanceStatus.values
+        ):
+            return CustomResponse.errorResponse(description="Invalid attendance status.")
+
+        for _, field in sent_halves:
+            if request.data.get(field) not in SESSION_STATUSES:
+                return CustomResponse.errorResponse(
+                    description=f"Invalid {field}. Use {', '.join(sorted(SESSION_STATUSES))}."
+                )
+
         try:
             with transaction.atomic():
 
-                # Lock the attendance record during the update.
-                attendance = StudentAttendance.objects.select_for_update().filter(
-                    id=attendance_uuid,
-                    school=school,
-                ).first()
+                attendance = (
+                    StudentAttendance.objects
+                    .select_for_update()
+                    .filter(id=attendance_uuid, school=school)
+                    .first()
+                )
 
                 if attendance is None:
+                    return CustomResponse.errorResponse(description="Student attendance not found.")
+
+                if "status" in request.data:
+                    apply_attendance(attendance, request.data.get("status"))
+
+                for session, field in sent_halves:
+                    apply_attendance(attendance, request.data.get(field), session)
+
+                # Approved full-day leave can't be changed away from LEAVE
+                full_day_leave = LeaveDay.objects.filter(
+                    leave__school=school,
+                    leave__student_id=attendance.student_id,
+                    leave__applicant_type=Leave.ApplicantType.STUDENT,
+                    leave__status=Leave.LeaveStatus.APPROVED,
+                    leave_date=attendance.attendance_date,
+                    duration=LeaveDay.Duration.FULL_DAY,
+                ).exists()
+
+                if full_day_leave and attendance.status != StudentAttendance.AttendanceStatus.LEAVE:
                     return CustomResponse.errorResponse(
-                        description="Student attendance not found."
+                        description=(
+                            "Attendance cannot be changed because "
+                            "the student has approved full-day leave."
+                        )
                     )
 
-                # Validate status
-                if "status" in request.data:
-                    status = request.data.get("status")
-
-                    if status not in StudentAttendance.AttendanceStatus.values:
-                        return CustomResponse.errorResponse(
-                            description="Invalid attendance status."
-                        )
-
-                    # Check approved leave for this exact date.
-                    approved_leave_day = LeaveDay.objects.filter(
-                        leave__school=school,
-                        leave__student_id=attendance.student_id,
-                        leave__applicant_type=Leave.ApplicantType.STUDENT,
-                        leave__status=Leave.LeaveStatus.APPROVED,
-                        leave_date=attendance.attendance_date,
-                        duration=LeaveDay.Duration.FULL_DAY,
-                    ).exists()
-
-                    # Prevent overriding approved full-day leave.
-                    if (
-                        approved_leave_day
-                        and status != StudentAttendance.AttendanceStatus.LEAVE
-                    ):
-                        return CustomResponse.errorResponse(
-                            description=(
-                                "Attendance cannot be changed because "
-                                "the student has approved full-day leave."
-                            )
-                        )
-
-                    attendance.status = status
-
-                # Update remarks
                 if "remarks" in request.data:
                     attendance.remarks = request.data.get("remarks")
 
-                # Record the staff member making the correction
                 attendance.marked_by = staff
 
                 attendance.save(
                     update_fields=[
                         "status",
+                        "morning_status",
+                        "afternoon_status",
                         "remarks",
                         "marked_by",
                         "updated_at",
@@ -708,10 +702,7 @@ class UpdateStudentAttendanceAPIView(APIView):
                 attendance_id=str(attendance_uuid),
                 updated_by=str(request.user.id),
             )
-
-            return CustomResponse.errorResponse(
-                description="Failed to update student attendance."
-            )
+            return CustomResponse.errorResponse(description="Failed to update student attendance.")
 
         application_logger.info(
             "student_attendance_updated",
@@ -719,6 +710,8 @@ class UpdateStudentAttendanceAPIView(APIView):
             attendance_id=str(attendance.id),
             student_id=str(attendance.student_id),
             status=attendance.status,
+            morning_status=attendance.morning_status,
+            afternoon_status=attendance.afternoon_status,
             updated_by=str(request.user.id),
         )
 
@@ -732,11 +725,10 @@ class UpdateStudentAttendanceAPIView(APIView):
                 "section_id": str(attendance.section_id),
                 "attendance_date": str(attendance.attendance_date),
                 "status": attendance.status,
+                "morning_status": attendance.morning_status,
+                "afternoon_status": attendance.afternoon_status,
                 "remarks": attendance.remarks,
-                "marked_by": {
-                    "id": str(staff.id),
-                    "name": staff.name,
-                },
+                "marked_by": {"id": str(staff.id), "name": staff.name},
             },
         )
 
@@ -751,10 +743,14 @@ class BulkMarkStaffAttendanceAPIView(APIView):
 
         attendance_date = request.data.get("attendance_date")
         staff_attendance = request.data.get("staff_attendance")
+        session = request.data.get("session") or None
 
         if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        if session and session not in SESSION_FIELD:
             return CustomResponse.errorResponse(
-                description="School not found."
+                description="Invalid session. Use MORNING or AFTERNOON."
             )
 
         marked_by = Staff.objects.filter(
@@ -769,9 +765,7 @@ class BulkMarkStaffAttendanceAPIView(APIView):
             )
 
         if not attendance_date:
-            return CustomResponse.errorResponse(
-                description="Attendance date is required."
-            )
+            return CustomResponse.errorResponse(description="Attendance date is required.")
 
         attendance_date = parse_date(str(attendance_date))
 
@@ -780,7 +774,7 @@ class BulkMarkStaffAttendanceAPIView(APIView):
                 description="Invalid attendance date. Use YYYY-MM-DD."
             )
 
-        if attendance_date > timezone.localdate():
+        if attendance_date > timezone.now().astimezone(SCHOOL_TIME_ZONE).date():
             return CustomResponse.errorResponse(
                 description="Attendance date cannot be in the future."
             )
@@ -790,10 +784,13 @@ class BulkMarkStaffAttendanceAPIView(APIView):
                 description="Staff attendance must be a non-empty list."
             )
 
+        allowed_statuses = (
+            SESSION_STATUSES if session else set(StaffAttendance.AttendanceStatus.values)
+        )
+
         validated_records = []
         seen_staff_ids = set()
 
-        # Validate request data
         for index, item in enumerate(staff_attendance):
             if not isinstance(item, dict):
                 return CustomResponse.errorResponse(
@@ -808,9 +805,12 @@ class BulkMarkStaffAttendanceAPIView(APIView):
                     description=f"Staff ID is required at index {index}."
                 )
 
-            if status not in StaffAttendance.AttendanceStatus.values:
+            if status not in allowed_statuses:
                 return CustomResponse.errorResponse(
-                    description=f"Invalid attendance status at index {index}."
+                    description=(
+                        f"Invalid attendance status at index {index}. "
+                        f"Use {', '.join(sorted(allowed_statuses))}."
+                    )
                 )
 
             try:
@@ -832,7 +832,6 @@ class BulkMarkStaffAttendanceAPIView(APIView):
 
             if check_in:
                 check_in = parse_time(str(check_in))
-
                 if check_in is None:
                     return CustomResponse.errorResponse(
                         description=f"Invalid check-in time at index {index}."
@@ -840,116 +839,115 @@ class BulkMarkStaffAttendanceAPIView(APIView):
 
             if check_out:
                 check_out = parse_time(str(check_out))
-
                 if check_out is None:
                     return CustomResponse.errorResponse(
                         description=f"Invalid check-out time at index {index}."
                     )
 
-            if check_in and check_out and check_out <= check_in:
-                return CustomResponse.errorResponse(
-                    description=(
-                        f"Check-out must be after check-in at index {index}."
-                    )
-                )
-
             validated_records.append({
                 "staff_id": staff_uuid,
                 "status": status,
-                "check_in": check_in,
-                "check_out": check_out,
+                "check_in": check_in or None,
+                "check_out": check_out or None,
                 "remarks": item.get("remarks"),
             })
 
-        # Fetch staff members in one query
-        staff_ids = [
-            item["staff_id"] for item in validated_records
-        ]
-
-        staff_members = Staff.objects.filter(
-            id__in=staff_ids,
-            school=school,
-        )
+        staff_ids = [item["staff_id"] for item in validated_records]
 
         staff_by_id = {
-            member.id: member for member in staff_members
+            member.id: member
+            for member in Staff.objects.filter(id__in=staff_ids, school=school)
         }
 
         if len(staff_by_id) != len(staff_ids):
             return CustomResponse.errorResponse(
-                description=(
-                    "One or more staff members were not found in this school."
-                )
+                description="One or more staff members were not found in this school."
             )
 
-        attendance_summary = {
-            status: 0
-            for status in StaffAttendance.AttendanceStatus.values
-        }
-
+        attendance_summary = {status: 0 for status in StaffAttendance.AttendanceStatus.values}
         created_count = 0
         updated_count = 0
 
         try:
             with transaction.atomic():
 
-                # Fetch approved leave for the selected staff and date.
-                approved_leave_days = LeaveDay.objects.filter(
-                    leave__school=school,
-                    leave__applicant_type=Leave.ApplicantType.STAFF,
-                    leave__staff_id__in=staff_ids,
-                    leave__status=Leave.LeaveStatus.APPROVED,
-                    leave_date=attendance_date,
-                ).select_related("leave")
-
                 leave_by_staff = {
                     leave_day.leave.staff_id: leave_day
-                    for leave_day in approved_leave_days
+                    for leave_day in LeaveDay.objects.filter(
+                        leave__school=school,
+                        leave__applicant_type=Leave.ApplicantType.STAFF,
+                        leave__staff_id__in=staff_ids,
+                        leave__status=Leave.LeaveStatus.APPROVED,
+                        leave_date=attendance_date,
+                    ).select_related("leave")
+                }
+
+                existing_by_staff = {
+                    row.staff_id: row
+                    for row in StaffAttendance.objects.select_for_update().filter(
+                        school=school,
+                        staff_id__in=staff_ids,
+                        attendance_date=attendance_date,
+                    )
                 }
 
                 for item in validated_records:
                     member = staff_by_id[item["staff_id"]]
-
-                    status = item["status"]
-                    check_in = item["check_in"]
-                    check_out = item["check_out"]
-                    remarks = item["remarks"]
-
                     leave_day = leave_by_staff.get(member.id)
 
-                    if leave_day:
-                        if (
-                            leave_day.duration
-                            == LeaveDay.Duration.FULL_DAY
-                        ):
-                            # Approved full-day leave takes precedence.
-                            status = StaffAttendance.AttendanceStatus.LEAVE
-                            check_in = None
-                            check_out = None
+                    full_day_leave = (
+                        leave_day is not None
+                        and leave_day.duration == LeaveDay.Duration.FULL_DAY
+                    )
+                    half_day_leave = (
+                        leave_day is not None
+                        and leave_day.duration == LeaveDay.Duration.HALF_DAY
+                    )
 
-                        elif (
-                            leave_day.duration
-                            == LeaveDay.Duration.HALF_DAY
-                        ):
-                            # Approved half-day leave is represented by
-                            # the attendance HALF_DAY status.
-                            status = StaffAttendance.AttendanceStatus.HALF_DAY
+                    attendance = existing_by_staff.get(member.id)
+                    created = attendance is None
 
-                    attendance, created = (
-                        StaffAttendance.objects.update_or_create(
+                    if created:
+                        attendance = StaffAttendance(
                             school=school,
                             staff=member,
                             attendance_date=attendance_date,
-                            defaults={
-                                "branch": member.branch,
-                                "status": status,
-                                "check_in": check_in,
-                                "check_out": check_out,
-                                "remarks": remarks,
-                                "marked_by": marked_by,
-                            },
                         )
-                    )
+
+                    attendance.branch = member.branch
+                    attendance.marked_by = marked_by
+
+                    if item["remarks"] is not None or created or not session:
+                        attendance.remarks = item["remarks"]
+
+                    # A second session call must not wipe the first one's times
+                    if item["check_in"] or not session:
+                        attendance.check_in = item["check_in"]
+                    if item["check_out"] or not session:
+                        attendance.check_out = item["check_out"]
+
+                    if full_day_leave:
+                        # Approved full-day leave takes precedence
+                        apply_attendance(attendance, StaffAttendance.AttendanceStatus.LEAVE)
+                        attendance.check_in = None
+                        attendance.check_out = None
+                    else:
+                        apply_attendance(attendance, item["status"], session)
+
+                        if half_day_leave:
+                            # Same rule as before: approved half-day leave -> HALF_DAY
+                            attendance.status = StaffAttendance.AttendanceStatus.HALF_DAY
+
+                    if (
+                        attendance.check_in
+                        and attendance.check_out
+                        and attendance.check_out <= attendance.check_in
+                    ):
+                        raise ValueError(
+                            f"Check-out must be after check-in for {member.name}."
+                        )
+
+                    attendance.save()
 
                     if created:
                         created_count += 1
@@ -958,22 +956,24 @@ class BulkMarkStaffAttendanceAPIView(APIView):
 
                     attendance_summary[attendance.status] += 1
 
+        except ValueError as exc:
+            return CustomResponse.errorResponse(description=str(exc))
+
         except Exception:
             application_logger.exception(
                 "bulk_staff_attendance_failed",
                 school_id=str(school.id),
                 attendance_date=str(attendance_date),
+                session=session,
             )
-
-            return CustomResponse.errorResponse(
-                description="Failed to save staff attendance."
-            )
+            return CustomResponse.errorResponse(description="Failed to save staff attendance.")
 
         application_logger.info(
             "bulk_staff_attendance_marked",
             school_id=str(school.id),
             marked_by=str(marked_by.id),
             attendance_date=str(attendance_date),
+            session=session,
             total_staff=len(validated_records),
             created_count=created_count,
             updated_count=updated_count,
@@ -983,16 +983,15 @@ class BulkMarkStaffAttendanceAPIView(APIView):
             description="Staff attendance saved successfully.",
             data={
                 "attendance_date": str(attendance_date),
+                "session": session,
                 "total_staff": len(validated_records),
                 "created_count": created_count,
                 "updated_count": updated_count,
-                "marked_by": {
-                    "id": str(marked_by.id),
-                    "name": marked_by.name,
-                },
+                "marked_by": {"id": str(marked_by.id), "name": marked_by.name},
                 "attendance_summary": attendance_summary,
             },
         )
+
 
 SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
 
@@ -1372,23 +1371,33 @@ class StaffAttendanceListAPIView(APIView):
 
 
 class UpdateStaffAttendanceAPIView(APIView):
+    """
+    PUT staff-attendance/<attendance_id>
+      status | morning_status / afternoon_status, check_in, check_out, remarks
+    """
+
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "staff_attendance.update"
+
+    ALLOWED_FIELDS = {
+        "status",
+        "morning_status",
+        "afternoon_status",
+        "check_in",
+        "check_out",
+        "remarks",
+    }
 
     def put(self, request, attendance_id):
         school = request.school
 
         if school is None:
-            return CustomResponse.errorResponse(
-                description="School not found."
-            )
+            return CustomResponse.errorResponse(description="School not found.")
 
         try:
             attendance_uuid = uuid.UUID(str(attendance_id))
         except (ValueError, TypeError, AttributeError):
-            return CustomResponse.errorResponse(
-                description="Invalid attendance ID."
-            )
+            return CustomResponse.errorResponse(description="Invalid attendance ID.")
 
         marked_by = Staff.objects.filter(
             user=request.user,
@@ -1401,41 +1410,65 @@ class UpdateStaffAttendanceAPIView(APIView):
                 description="Active staff record not found for this user."
             )
 
-        allowed_fields = {
-            "status",
-            "check_in",
-            "check_out",
-            "remarks",
-        }
+        if not request.data:
+            return CustomResponse.errorResponse(description="Provide at least one field to update.")
 
-        invalid_fields = set(request.data.keys()) - allowed_fields
+        invalid_fields = set(request.data.keys()) - self.ALLOWED_FIELDS
 
         if invalid_fields:
             return CustomResponse.errorResponse(
-                description=(
-                    f"Invalid fields: {', '.join(sorted(invalid_fields))}."
-                )
+                description=f"Invalid fields: {', '.join(sorted(invalid_fields))}."
             )
 
-        if not request.data:
+        sent_halves = [
+            (session, field) for session, field in SESSION_FIELD.items()
+            if field in request.data
+        ]
+
+        if "status" in request.data and sent_halves:
             return CustomResponse.errorResponse(
-                description="Provide at least one field to update."
+                description="Send either status or morning_status / afternoon_status, not both."
             )
+
+        if (
+            "status" in request.data
+            and request.data.get("status") not in StaffAttendance.AttendanceStatus.values
+        ):
+            return CustomResponse.errorResponse(description="Invalid attendance status.")
+
+        for _, field in sent_halves:
+            if request.data.get(field) not in SESSION_STATUSES:
+                return CustomResponse.errorResponse(
+                    description=f"Invalid {field}. Use {', '.join(sorted(SESSION_STATUSES))}."
+                )
+
+        # Parse times before opening the transaction
+        parsed_times = {}
+        for field in ("check_in", "check_out"):
+            if field not in request.data:
+                continue
+            value = request.data.get(field)
+            if value in (None, ""):
+                parsed_times[field] = None
+                continue
+            parsed = parse_time(str(value))
+            if parsed is None:
+                return CustomResponse.errorResponse(description=f"Invalid {field} time. Use HH:MM.")
+            parsed_times[field] = parsed
 
         try:
             with transaction.atomic():
 
-                attendance = StaffAttendance.objects.select_for_update().filter(
-                    id=attendance_uuid,
-                    school=school,
-                ).first()
+                attendance = (
+                    StaffAttendance.objects
+                    .select_for_update()
+                    .filter(id=attendance_uuid, school=school)
+                    .first()
+                )
 
                 if attendance is None:
-                    return CustomResponse.errorResponse(
-                        description="Staff attendance not found."
-                    )
+                    return CustomResponse.errorResponse(description="Staff attendance not found.")
 
-                # Check approved leave for this staff member and date.
                 approved_leave_day = LeaveDay.objects.filter(
                     leave__school=school,
                     leave__staff_id=attendance.staff_id,
@@ -1444,88 +1477,59 @@ class UpdateStaffAttendanceAPIView(APIView):
                     leave_date=attendance.attendance_date,
                 ).first()
 
-                requested_status = request.data.get(
-                    "status",
-                    attendance.status,
+                full_day_leave = (
+                    approved_leave_day is not None
+                    and approved_leave_day.duration == LeaveDay.Duration.FULL_DAY
+                )
+                half_day_leave = (
+                    approved_leave_day is not None
+                    and approved_leave_day.duration == LeaveDay.Duration.HALF_DAY
                 )
 
-                if requested_status not in StaffAttendance.AttendanceStatus.values:
+                requested_status = request.data.get("status")
+
+                # Same leave guards as before
+                if (
+                    full_day_leave
+                    and "status" in request.data
+                    and requested_status != StaffAttendance.AttendanceStatus.LEAVE
+                ):
                     return CustomResponse.errorResponse(
-                        description="Invalid attendance status."
+                        description=(
+                            "Attendance cannot be changed because "
+                            "the staff member has approved full-day leave."
+                        )
                     )
 
-                if approved_leave_day:
-                    if (
-                        approved_leave_day.duration
-                        == LeaveDay.Duration.FULL_DAY
-                    ):
-                        # Full-day approved leave must remain LEAVE.
-                        if (
-                            "status" in request.data
-                            and requested_status
-                            != StaffAttendance.AttendanceStatus.LEAVE
-                        ):
-                            return CustomResponse.errorResponse(
-                                description=(
-                                    "Attendance cannot be changed because "
-                                    "the staff member has approved full-day leave."
-                                )
-                            )
-
-                        attendance.status = (
-                            StaffAttendance.AttendanceStatus.LEAVE
-                        )
-                        attendance.check_in = None
-                        attendance.check_out = None
-
-                    elif (
-                        approved_leave_day.duration
-                        == LeaveDay.Duration.HALF_DAY
-                    ):
-                        # Preserve the half-day leave attendance status.
-                        if (
-                            "status" in request.data
-                            and requested_status
-                            != StaffAttendance.AttendanceStatus.HALF_DAY
-                        ):
-                            return CustomResponse.errorResponse(
-                                description=(
-                                    "Attendance cannot be changed because "
-                                    "the staff member has approved half-day leave."
-                                )
-                            )
-
-                        attendance.status = (
-                            StaffAttendance.AttendanceStatus.HALF_DAY
-                        )
-
-                elif "status" in request.data:
-                    attendance.status = requested_status
-
-                # Update check-in/check-out only when full-day leave
-                # does not require them to be cleared.
-                if not (
-                    approved_leave_day
-                    and approved_leave_day.duration
-                    == LeaveDay.Duration.FULL_DAY
+                if (
+                    half_day_leave
+                    and "status" in request.data
+                    and requested_status != StaffAttendance.AttendanceStatus.HALF_DAY
                 ):
-                    for field in ["check_in", "check_out"]:
-                        if field in request.data:
-                            value = request.data.get(field)
+                    return CustomResponse.errorResponse(
+                        description=(
+                            "Attendance cannot be changed because "
+                            "the staff member has approved half-day leave."
+                        )
+                    )
 
-                            if value in [None, ""]:
-                                setattr(attendance, field, None)
-                            else:
-                                parsed_time = parse_time(str(value))
+                if "status" in request.data:
+                    apply_attendance(attendance, requested_status)
 
-                                if parsed_time is None:
-                                    return CustomResponse.errorResponse(
-                                        description=(
-                                            f"Invalid {field} time. Use HH:MM."
-                                        )
-                                    )
+                for session, field in sent_halves:
+                    apply_attendance(attendance, request.data.get(field), session)
 
-                                setattr(attendance, field, parsed_time)
+                # Leave rules always win on the day status
+                if full_day_leave:
+                    apply_attendance(attendance, StaffAttendance.AttendanceStatus.LEAVE)
+                    attendance.check_in = None
+                    attendance.check_out = None
+                elif half_day_leave:
+                    attendance.status = StaffAttendance.AttendanceStatus.HALF_DAY
+
+                if not full_day_leave:
+                    for field, value in parsed_times.items():
+                        setattr(attendance, field, value)
 
                 if (
                     attendance.check_in
@@ -1533,9 +1537,7 @@ class UpdateStaffAttendanceAPIView(APIView):
                     and attendance.check_out <= attendance.check_in
                 ):
                     return CustomResponse.errorResponse(
-                        description=(
-                            "Check-out time must be after check-in time."
-                        )
+                        description="Check-out time must be after check-in time."
                     )
 
                 if "remarks" in request.data:
@@ -1551,10 +1553,7 @@ class UpdateStaffAttendanceAPIView(APIView):
                 attendance_id=str(attendance_uuid),
                 updated_by=str(marked_by.id),
             )
-
-            return CustomResponse.errorResponse(
-                description="Failed to update staff attendance."
-            )
+            return CustomResponse.errorResponse(description="Failed to update staff attendance.")
 
         application_logger.info(
             "staff_attendance_updated",
@@ -1562,6 +1561,8 @@ class UpdateStaffAttendanceAPIView(APIView):
             attendance_id=str(attendance.id),
             staff_id=str(attendance.staff_id),
             status=attendance.status,
+            morning_status=attendance.morning_status,
+            afternoon_status=attendance.afternoon_status,
             updated_by=str(marked_by.id),
         )
 
@@ -1573,21 +1574,16 @@ class UpdateStaffAttendanceAPIView(APIView):
                 "staff_name": attendance.staff.name,
                 "attendance_date": str(attendance.attendance_date),
                 "status": attendance.status,
-                "check_in": (
-                    attendance.check_in.isoformat()
-                    if attendance.check_in else None
-                ),
-                "check_out": (
-                    attendance.check_out.isoformat()
-                    if attendance.check_out else None
-                ),
+                "morning_status": attendance.morning_status,
+                "afternoon_status": attendance.afternoon_status,
+                "check_in": attendance.check_in.isoformat() if attendance.check_in else None,
+                "check_out": attendance.check_out.isoformat() if attendance.check_out else None,
                 "remarks": attendance.remarks,
-                "marked_by": {
-                    "id": str(marked_by.id),
-                    "name": marked_by.name,
-                },
+                "marked_by": {"id": str(marked_by.id), "name": marked_by.name},
             },
         )
+
+
 class StaffAttendanceSummaryAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "staff_attendance.view"

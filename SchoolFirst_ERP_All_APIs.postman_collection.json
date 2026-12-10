@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "3f6be8ef-3ef6-4f1d-a1b5-ef1c2e9698a8",
+    "_postman_id": "625f0502-7abe-40f1-842b-ecd56f617028",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -6709,7 +6709,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"grade_id\": \"{{gradeId}}\",\n  \"section_id\": \"{{sectionId}}\",\n  \"attendance_date\": \"2026-11-26\",\n  \"students\": [\n    {\n      \"student_id\": \"{{kidId}}\",\n      \"status\": \"ACTIVE\",\n      \"remarks\": \"Sample remarks\"\n    }\n  ]\n}",
+              "raw": "{\n  \"grade_id\": \"{{gradeId}}\",\n  \"section_id\": \"{{sectionId}}\",\n  \"attendance_date\": \"2026-11-26\",\n  \"students\": [\n    {\n      \"student_id\": \"{{kidId}}\",\n      \"status\": \"ACTIVE\",\n      \"remarks\": \"Sample remarks\"\n    }\n  ],\n  \"session\": \"Sample session\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -6837,7 +6837,7 @@
                 }
               }
             },
-            "description": "View: UpdateStudentAttendanceAPIView (apps.backoffice.views.attendance)\nPermission: student_attendance.update\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: UpdateStudentAttendanceAPIView (apps.backoffice.views.attendance)\nPermission: student_attendance.update\nPUT student-attendance/<attendance_id>\n  { \"status\": \"...\", \"remarks\": \"...\" }                     full day (as before)\n  { \"morning_status\": \"...\", \"afternoon_status\": \"...\" }     one or both halves\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -6869,7 +6869,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"attendance_date\": \"2026-11-26\",\n  \"staff_attendance\": [\n    {\n      \"staff_id\": \"{{staffId}}\",\n      \"status\": \"ACTIVE\",\n      \"check_in\": \"09:00\",\n      \"check_out\": \"09:00\",\n      \"remarks\": \"Sample remarks\"\n    }\n  ]\n}",
+              "raw": "{\n  \"attendance_date\": \"2026-11-26\",\n  \"staff_attendance\": [\n    {\n      \"staff_id\": \"{{staffId}}\",\n      \"status\": \"ACTIVE\",\n      \"check_in\": \"09:00\",\n      \"check_out\": \"09:00\",\n      \"remarks\": \"Sample remarks\"\n    }\n  ],\n  \"session\": \"Sample session\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -7012,7 +7012,7 @@
                 }
               }
             },
-            "description": "View: UpdateStaffAttendanceAPIView (apps.backoffice.views.attendance)\nPermission: staff_attendance.update\nBody/query fields are read from the code; example values are placeholders."
+            "description": "View: UpdateStaffAttendanceAPIView (apps.backoffice.views.attendance)\nPermission: staff_attendance.update\nPUT staff-attendance/<attendance_id>\n  status | morning_status / afternoon_status, check_in, check_out, remarks\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
@@ -8754,6 +8754,11 @@
                   "key": "search",
                   "value": "Sample search",
                   "disabled": true
+                },
+                {
+                  "key": "content_format",
+                  "value": "Sample content format",
+                  "disabled": true
                 }
               ]
             },
@@ -8790,7 +8795,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"subject_id\": \"{{subjectId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"thumbnail_image\": \"https://example.com/file.png\",\n  \"estimated_duration\": 1,\n  \"serial_number\": 1,\n  \"status\": \"ACTIVE\",\n  \"is_active\": false\n}",
+              "raw": "{\n  \"subject_id\": \"{{subjectId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"pdf_url\": \"Sample pdf url\",\n  \"content_format\": \"Sample content format\",\n  \"total_pages\": 1,\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"thumbnail_image\": \"https://example.com/file.png\",\n  \"estimated_duration\": 1,\n  \"serial_number\": 1,\n  \"status\": \"ACTIVE\",\n  \"is_active\": false\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -8837,7 +8842,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"thumbnail_image\": \"https://example.com/file.png\",\n  \"estimated_duration\": 1,\n  \"serial_number\": 1,\n  \"status\": \"ACTIVE\",\n  \"is_active\": false,\n  \"subject_id\": \"{{subjectId}}\",\n  \"grade_id\": \"{{gradeId}}\"\n}",
+              "raw": "{\n  \"title\": \"Sample title\",\n  \"description\": \"Sample description\",\n  \"thumbnail_image\": \"https://example.com/file.png\",\n  \"estimated_duration\": 1,\n  \"serial_number\": 1,\n  \"status\": \"ACTIVE\",\n  \"is_active\": false,\n  \"subject_id\": \"{{subjectId}}\",\n  \"grade_id\": \"{{gradeId}}\",\n  \"content_format\": \"Sample content format\",\n  \"pdf_url\": \"Sample pdf url\",\n  \"total_pages\": 1\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -9547,6 +9552,86 @@
               ]
             },
             "description": "View: SchoolManagementDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: school.dashboard\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Academic Calendar Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/calendar/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "calendar",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academicYearId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "term_id",
+                  "value": "{{termId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "selected_date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: AcademicCalendarDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: academic_calendar.view\nGET calendar/dashboard\n    ?academic_year_id=   default current year\n    &term_id=            optional (adds that term's numbers)\n    &start=2026-08-30&end=2026-10-03   visible range (month/week/day/agenda)\n    &selected_date=2026-09-15          right panel, default today\nHeader X-Branch-Id optional.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Principal Calendar Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "X-Branch-Id",
+                "value": "{{branchId}}",
+                "type": "text",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/dashboard/calendar/principal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "dashboard",
+                "calendar",
+                "principal"
+              ]
+            },
+            "description": "View: PrincipalCalendarDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: academic_calendar.view\nGET dashboard/principal/calendar\nHeader X-Branch-Id optional.\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -19489,7 +19574,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"route_name\": \"Sample route name\",\n  \"route_code\": \"Sample route code\",\n  \"source\": \"Sample source\",\n  \"destination\": \"Sample destination\",\n  \"shift\": \"Sample shift\",\n  \"total_distance\": 1,\n  \"estimated_duration\": 1,\n  \"status\": \"ACTIVE\",\n  \"stops\": [\n    {\n      \"stop_id\": \"{{stopId}}\",\n      \"stop_order\": 1,\n      \"pickup_time\": \"09:00\",\n      \"drop_time\": \"09:00\",\n      \"estimated_travel_time\": \"09:00\",\n      \"distance_from_previous_stop\": 1\n    }\n  ]\n}",
+              "raw": "{\n  \"branch_id\": \"{{branchId}}\",\n  \"shift\": \"Sample shift\",\n  \"status\": \"ACTIVE\",\n  \"total_distance\": 1,\n  \"estimated_duration\": 1,\n  \"stops\": [],\n  \"route_code\": \"Sample route code\",\n  \"route_name\": \"Sample route name\",\n  \"source\": \"Sample source\",\n  \"destination\": \"Sample destination\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -19591,19 +19676,19 @@
               }
             ],
             "url": {
-              "raw": "{{baseUrl}}/backoffice/route-stop/:stop_id",
+              "raw": "{{baseUrl}}/backoffice/route-stop/:route_stop_id",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "backoffice",
                 "route-stop",
-                ":stop_id"
+                ":route_stop_id"
               ],
               "variable": [
                 {
-                  "key": "stop_id",
-                  "value": "{{stopId}}"
+                  "key": "route_stop_id",
+                  "value": "{{routeStopId}}"
                 }
               ]
             },
@@ -21912,6 +21997,11 @@
     },
     {
       "key": "routeId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "routeStopId",
       "value": "",
       "type": "string"
     },

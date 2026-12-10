@@ -406,6 +406,25 @@ class GradeSubjectListAPIView(APIView):
             return CustomResponse.errorResponse(
                 description="Academic year is required."
             )
+        academic_year_uuid = parse_uuid(academic_year_id)
+
+        if academic_year_uuid is None:
+            return CustomResponse.errorResponse(
+                description=(
+                    "Invalid academic year. Send the academic year id"
+
+                )
+            )
+
+        academic_year = AcademicYear.objects.filter(
+            id=academic_year_uuid,
+            school=school,
+        ).first()
+
+        if academic_year is None:
+            return CustomResponse.errorResponse(
+                description="Academic year not found for this school."
+            )
 
         try:
             grades = (

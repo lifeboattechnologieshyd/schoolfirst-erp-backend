@@ -2,18 +2,20 @@ from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
 from django.utils import timezone
+from django.utils.dateparse import parse_time
 from rest_framework import generics
 
 from apps.fee.models import FeeType, StudentFee
 from apps.school.models.school import Branch, Staff, Student, AcademicYear
 from apps.transport.models import Vehicle, VehicleDocument, Route, RouteStop, VehicleAssignment, StudentTransport, Stop, \
     Trip, TripAttendance, LiveLocation, TripEvent, LocationHistory, TripStopStatus, TransportFeeRule
+from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
 from shared.utils.logger import application_logger, audit_logger
 from shared.utils.transport import update_live_location
 
-from django.db.models import Count, Q, Prefetch
+from django.db.models import Count, Q, Prefetch, F
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -2700,511 +2702,309 @@ class RouteDetailsAPIView(APIView):
 #         )
 
 
+class RouteUpdateError(Exception):
+    """Validation error -> 400 with this message."""
+
+
+def _clean_decimal(value, label, allow_null=True):
+    if value in (None, ""):
+        if allow_null:
+            return None
+        raise RouteUpdateError(f"{label} is required.")
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise RouteUpdateError(f"{label} must be a number.")
+    if not number.is_finite() or number < 0:
+        raise RouteUpdateError(f"{label} must be 0 or more.")
+    if number >= Decimal("10000"):          # max_digits=6, decimal_places=2
+        raise RouteUpdateError(f"{label} is too large.")
+    return round(number, 2)
+
+
+def _clean_positive_int(value, label):
+    if value in (None, ""):
+        return None
+    try:
+        number = int(value)
+    except (ValueError, TypeError):
+        raise RouteUpdateError(f"{label} must be a whole number.")
+    if number < 0:
+        raise RouteUpdateError(f"{label} must be 0 or more.")
+    return number
+
+
+def _clean_time(value, label):
+    if value in (None, ""):
+        return None
+    parsed = parse_time(str(value))
+    if parsed is None:
+        raise RouteUpdateError(f"{label}: invalid time. Use HH:MM.")
+    return parsed
+
+
+def clean_route_stops(stops, school, branch):
+    """
+    Validate the stops list. Returns (rows, stops_by_id) where rows is
+    a list of dicts with the RouteStop field values, in stop_order.
+    """
+    if not isinstance(stops, list):
+        raise RouteUpdateError("stops must be a list.")
+
+    rows = []
+    seen_stops = set()
+
+    for index, stop_data in enumerate(stops, start=1):
+        if not isinstance(stop_data, dict):
+            raise RouteUpdateError(f"Stop {index}: each stop must be an object.")
+
+        stop_uuid = parse_uuid(stop_data.get("stop_id"))
+        if stop_uuid is None:
+            raise RouteUpdateError(f"Stop {index}: valid stop_id is required.")
+        if stop_uuid in seen_stops:
+            raise RouteUpdateError("Duplicate stops are not allowed.")
+        seen_stops.add(stop_uuid)
+
+        if stop_data.get("stop_order") in (None, ""):
+            raise RouteUpdateError(f"Stop {index}: stop_order is required.")
+        try:
+            stop_order = int(stop_data.get("stop_order"))
+        except (ValueError, TypeError):
+            raise RouteUpdateError(f"Stop {index}: invalid stop_order.")
+
+        rows.append({
+            "stop_id": stop_uuid,
+            "stop_order": stop_order,
+            "pickup_time": _clean_time(stop_data.get("pickup_time"), f"Stop {index} pickup_time"),
+            "drop_time": _clean_time(stop_data.get("drop_time"), f"Stop {index} drop_time"),
+            "distance_from_previous_stop": (
+                _clean_decimal(
+                    stop_data.get("distance_from_previous_stop"),
+                    f"Stop {index} distance_from_previous_stop",
+                ) or Decimal("0")
+            ),
+            "estimated_travel_time": _clean_positive_int(
+                stop_data.get("estimated_travel_time"),
+                f"Stop {index} estimated_travel_time",
+            ),
+        })
+
+    # Orders must be exactly 1..n
+    orders = sorted(row["stop_order"] for row in rows)
+    if orders != list(range(1, len(rows) + 1)):
+        raise RouteUpdateError("Stop orders must start from 1 and be sequential (no gaps or duplicates).")
+
+    stops_by_id = {
+        stop.id: stop
+        for stop in Stop.objects.filter(id__in=seen_stops, school=school)
+    }
+
+    for row in rows:
+        stop = stops_by_id.get(row["stop_id"])
+        if stop is None:
+            raise RouteUpdateError(f"Stop not found: {row['stop_id']}.")
+        if branch and stop.branch_id and stop.branch_id != branch.id:
+            raise RouteUpdateError(
+                f"Stop '{stop.stop_name}' does not belong to the route branch."
+            )
+
+    rows.sort(key=lambda row: row["stop_order"])
+    return rows, stops_by_id
+
+
+def sync_route_stops(route, rows, stops_by_id):
+    """
+    Make the route's stops match rows WITHOUT deleting kept rows, so
+    route_stop_id stays the same. Returns a change summary.
+
+    all_objects is used so soft-deleted rows (still in the table) are
+    included: they would otherwise break unique (route, stop) and
+    unique (route, stop_order).
+    """
+    wanted = {row["stop_id"] for row in rows}
+
+    # 1. Remove stops taken off the route (and old soft-deleted leftovers)
+    removed, _ = (
+        RouteStop.all_objects
+        .filter(route=route)
+        .exclude(stop_id__in=wanted)
+        .delete()
+    )
+
+    # 2. Park the kept rows on temporary orders (1001+), so a reorder
+    #    like 1 <-> 2 never collides with unique (route, stop_order)
+    RouteStop.all_objects.filter(route=route).update(stop_order=F("stop_order") + 1000)
+
+    existing = {
+        route_stop.stop_id: route_stop
+        for route_stop in RouteStop.all_objects.filter(route=route)
+    }
+
+    created = updated = 0
+    fields = ["stop_order", "pickup_time", "drop_time",
+              "distance_from_previous_stop", "estimated_travel_time"]
+
+    # 3. Update kept rows (same id) / create new ones
+    for row in rows:
+        route_stop = existing.get(row["stop_id"])
+
+        if route_stop:
+            for field in fields:
+                setattr(route_stop, field, row[field])
+            # bring back a soft-deleted row instead of inserting a duplicate
+            route_stop.is_deleted = False
+            route_stop.deleted_at = None
+            route_stop.deleted_by = None
+            route_stop.save()
+            updated += 1
+        else:
+            RouteStop.objects.create(
+                route=route,
+                stop=stops_by_id[row["stop_id"]],
+                **{field: row[field] for field in fields},
+            )
+            created += 1
+
+    return {"stops_created": created, "stops_updated": updated, "stops_removed": removed}
+
+
 class UpdateRouteAPIView(APIView):
 
-    permission_classes = [
-        IsAuthenticated,
-        HasPermission,
-    ]
-
+    permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "route.update"
 
     def put(self, request, route_id):
-
         school = request.school
+        data = request.data
 
         application_logger.info(
             "route_update_requested",
             requested_by=str(request.user.id),
             school_id=str(school.id) if school else None,
             route_id=str(route_id),
+            stops_sent="stops" in data,
         )
-
-        # =========================================================
-        # SCHOOL VALIDATION
-        # =========================================================
 
         if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
 
-            application_logger.warning(
-                "route_update_failed",
-                requested_by=str(request.user.id),
-                reason="school_not_found",
-            )
-
-            return CustomResponse.errorResponse(
-                description="School not found."
-            )
-
-        # =========================================================
-        # GET ROUTE
-        # =========================================================
-
-        route = (
-            Route.objects
-            .filter(
-                id=route_id,
-                school=school,
-            )
-            .first()
-        )
+        route = Route.objects.filter(id=route_id, school=school).select_related("branch").first()
 
         if route is None:
-
-            application_logger.warning(
-                "route_update_failed",
-                requested_by=str(request.user.id),
-                school_id=str(school.id),
-                route_id=str(route_id),
-                reason="route_not_found",
-            )
-
             return CustomResponse.errorResponse(
                 description="Route not found.",
                 status_code=404,
             )
 
-        # =========================================================
-        # BRANCH
-        # =========================================================
-
-        branch = route.branch
-
-        if "branch_id" in request.data:
-
-            branch_id = request.data.get("branch_id")
-
-            if branch_id:
-
-                branch = (
-                    Branch.objects
-                    .filter(
-                        id=branch_id,
-                        school=school,
-                    )
-                    .first()
-                )
-
-                if branch is None:
-
-                    return CustomResponse.errorResponse(
-                        description="Branch not found."
-                    )
-
-            else:
-
-                branch = None
-
-        # =========================================================
-        # ROUTE FIELDS
-        # =========================================================
-
-        route_name = route.route_name
-        route_code = route.route_code
-        source = route.source
-        destination = route.destination
-        shift = route.shift
-        total_distance = route.total_distance
-        estimated_duration = route.estimated_duration
-        route_status = route.status
-
-        if "route_name" in request.data:
-
-            value = request.data.get("route_name")
-
-            if value is not None:
-                route_name = value.strip()
-
-        if "route_code" in request.data:
-
-            value = request.data.get("route_code")
-
-            if value is not None:
-
-                route_code = value.strip()
-
-                # Check duplicate route code
-                if (
-                    Route.objects
-                    .filter(
-                        school=school,
-                        route_code=route_code,
-                    )
-                    .exclude(id=route.id)
-                    .exists()
-                ):
-
-                    return CustomResponse.errorResponse(
-                        description="Route code already exists."
-                    )
-
-        if "source" in request.data:
-
-            value = request.data.get("source")
-
-            if value is not None:
-                source = value.strip()
-
-        if "destination" in request.data:
-
-            value = request.data.get("destination")
-
-            if value is not None:
-                destination = value.strip()
-
-        # =========================================================
-        # SHIFT
-        # =========================================================
-
-        if "shift" in request.data:
-
-            shift = request.data.get("shift")
-
-            if shift not in Route.Shift.values:
-
-                return CustomResponse.errorResponse(
-                    description="Invalid shift."
-                )
-
-        # =========================================================
-        # OPTIONAL FIELDS
-        # =========================================================
-
-        if "total_distance" in request.data:
-
-            total_distance = request.data.get(
-                "total_distance"
-            )
-
-        if "estimated_duration" in request.data:
-
-            estimated_duration = request.data.get(
-                "estimated_duration"
-            )
-
-        if "status" in request.data:
-
-            route_status = request.data.get("status")
-
-            if route_status not in Route.Status.values:
-
-                return CustomResponse.errorResponse(
-                    description="Invalid status."
-                )
-
-        # =========================================================
-        # STOPS
-        # =========================================================
-
-        stops_provided = "stops" in request.data
-
-        stops = request.data.get("stops")
-
-        if stops_provided:
-
-            if stops is None:
-                stops = []
-
-            if not isinstance(stops, list):
-
-                return CustomResponse.errorResponse(
-                    description="stops must be a list."
-                )
-
-        # =========================================================
-        # STOP VALIDATION
-        # =========================================================
-
-        stops_by_id = {}
-
-        if stops_provided and stops:
-
-            stop_orders = []
-
-            for stop_data in stops:
-
-                if not isinstance(stop_data, dict):
-
-                    return CustomResponse.errorResponse(
-                        description="Each stop must be an object."
-                    )
-
-                stop_id = stop_data.get("stop_id")
-                stop_order = stop_data.get("stop_order")
-
-                if not stop_id:
-
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "stop_id is required for every stop."
-                        )
-                    )
-
-                if stop_order in [None, ""]:
-
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "stop_order is required for every stop."
-                        )
-                    )
-
-                try:
-
-                    stop_order = int(stop_order)
-
-                    if stop_order < 1:
-
-                        return CustomResponse.errorResponse(
-                            description=(
-                                "stop_order must be greater than 0."
-                            )
-                        )
-
-                except (ValueError, TypeError):
-
-                    return CustomResponse.errorResponse(
-                        description="Invalid stop_order."
-                    )
-
-                stop_orders.append(stop_order)
-
-            # =====================================================
-            # DUPLICATE STOP ORDER
-            # =====================================================
-
-            if len(stop_orders) != len(set(stop_orders)):
-
-                return CustomResponse.errorResponse(
-                    description=(
-                        "Duplicate stop orders are not allowed."
-                    )
-                )
-
-            # =====================================================
-            # SEQUENTIAL STOP ORDER
-            # =====================================================
-
-            expected_orders = list(
-                range(1, len(stops) + 1)
-            )
-
-            if sorted(stop_orders) != expected_orders:
-
-                return CustomResponse.errorResponse(
-                    description=(
-                        "Stop orders must start from 1 "
-                        "and be sequential."
-                    )
-                )
-
-            # =====================================================
-            # DUPLICATE STOP IDS
-            # =====================================================
-
-            stop_ids = [
-                stop_data.get("stop_id")
-                for stop_data in stops
-            ]
-
-            if len(stop_ids) != len(set(stop_ids)):
-
-                return CustomResponse.errorResponse(
-                    description="Duplicate stops are not allowed."
-                )
-
-            # =====================================================
-            # GET STOPS
-            # =====================================================
-
-            stop_queryset = (
-                Stop.objects
-                .filter(
-                    id__in=stop_ids,
-                    school=school,
-                )
-            )
-
-            stops_by_id = {
-                str(stop.id): stop
-                for stop in stop_queryset
-            }
-
-            # =====================================================
-            # VALIDATE STOPS EXIST
-            # =====================================================
-
-            for stop_id in stop_ids:
-
-                stop = stops_by_id.get(
-                    str(stop_id)
-                )
-
-                if stop is None:
-
-                    return CustomResponse.errorResponse(
-                        description=f"Stop not found: {stop_id}.",
-                        status_code=404,
-                    )
-
-            # =====================================================
-            # VALIDATE BRANCH
-            # =====================================================
-
-            if branch:
-
-                for stop in stops_by_id.values():
-
-                    if stop.branch_id:
-
-                        if stop.branch_id != branch.id:
-
-                            return CustomResponse.errorResponse(
-                                description=(
-                                    f"Stop '{stop.stop_name}' "
-                                    "does not belong to the route branch."
-                                )
-                            )
-
-            # =====================================================
-            # SCHOOL STOP VALIDATION
-            # =====================================================
-
-            # school_stop_indexes = []
-            #
-            # for index, stop_data in enumerate(stops):
-            #
-            #     stop = stops_by_id.get(
-            #         str(stop_data.get("stop_id"))
-            #     )
-            #
-            #     if stop.stop_type == Stop.StopType.SCHOOL:
-            #
-            #         school_stop_indexes.append(index)
-            #
-            # if len(school_stop_indexes) > 1:
-            #
-            #     return CustomResponse.errorResponse(
-            #         description=(
-            #             "A route can have only one school stop."
-            #         )
-            #     )
-            #
-            # if school_stop_indexes:
-            #
-            #     school_stop_index = (
-            #         school_stop_indexes[0]
-            #     )
-            #
-            #     # Morning
-            #     if shift == Route.Shift.MORNING:
-            #
-            #         if school_stop_index != len(stops) - 1:
-            #
-            #             return CustomResponse.errorResponse(
-            #                 description=(
-            #                     "For morning routes, the school "
-            #                     "stop must be the last stop."
-            #                 )
-            #             )
-            #
-            #     # Evening
-            #     elif shift == Route.Shift.EVENING:
-            #
-            #         if school_stop_index != 0:
-            #
-            #             return CustomResponse.errorResponse(
-            #                 description=(
-            #                     "For evening routes, the school "
-            #                     "stop must be the first stop."
-            #                 )
-            #             )
-
-        # =========================================================
-        # UPDATE
-        # =========================================================
+        summary = None
 
         try:
+            # =====================================================
+            # ROUTE FIELDS (partial)
+            # =====================================================
+            branch = route.branch
 
+            if "branch_id" in data:
+                if data.get("branch_id"):
+                    branch = Branch.objects.filter(
+                        id=parse_uuid(data.get("branch_id")), school=school,
+                    ).first()
+                    if branch is None:
+                        raise RouteUpdateError("Branch not found.")
+                else:
+                    branch = None
+
+            for field in ("route_name", "route_code", "source", "destination"):
+                if field in data:
+                    value = str(data.get(field) or "").strip()
+                    if not value:
+                        raise RouteUpdateError(f"{field} cannot be empty.")
+                    setattr(route, field, value)
+
+            if "route_code" in data and (
+                Route.objects
+                .filter(school=school, route_code__iexact=route.route_code)
+                .exclude(id=route.id)
+                .exists()
+            ):
+                raise RouteUpdateError("Route code already exists.")
+
+            if "shift" in data:
+                if data.get("shift") not in Route.Shift.values:
+                    raise RouteUpdateError(
+                        f"Invalid shift. Use {', '.join(Route.Shift.values)}."
+                    )
+                route.shift = data.get("shift")
+
+            if "status" in data:
+                if data.get("status") not in Route.Status.values:
+                    raise RouteUpdateError(
+                        f"Invalid status. Use {', '.join(Route.Status.values)}."
+                    )
+                route.status = data.get("status")
+
+            if "total_distance" in data:
+                route.total_distance = _clean_decimal(data.get("total_distance"), "total_distance")
+
+            if "estimated_duration" in data:
+                route.estimated_duration = _clean_positive_int(
+                    data.get("estimated_duration"), "estimated_duration",
+                )
+
+            route.branch = branch
+
+            # =====================================================
+            # STOPS (validated before anything is saved)
+            # =====================================================
+            stops_provided = "stops" in data
+            rows, stops_by_id = [], {}
+
+            if stops_provided:
+                rows, stops_by_id = clean_route_stops(data.get("stops") or [], school, branch)
+
+            # Branch changed but stops not sent: existing stops must fit it
+            if not stops_provided and "branch_id" in data and branch:
+                wrong = (
+                    RouteStop.objects
+                    .filter(route=route, stop__branch__isnull=False)
+                    .exclude(stop__branch_id=branch.id)
+                    .select_related("stop")
+                    .first()
+                )
+                if wrong:
+                    raise RouteUpdateError(
+                        f"Stop '{wrong.stop.stop_name}' does not belong to the new branch. "
+                        "Send stops to change them."
+                    )
+
+            # =====================================================
+            # SAVE
+            # =====================================================
             with transaction.atomic():
-
-                # -------------------------------------------------
-                # UPDATE ROUTE
-                # -------------------------------------------------
-
-                route.branch = branch
-                route.route_name = route_name
-                route.route_code = route_code
-                route.source = source
-                route.destination = destination
-                route.total_distance = total_distance
-                route.estimated_duration = estimated_duration
-                route.shift = shift
-                route.status = route_status
-
                 route.save()
 
-                # -------------------------------------------------
-                # UPDATE STOPS ONLY IF PROVIDED
-                # -------------------------------------------------
-
                 if stops_provided:
+                    summary = sync_route_stops(route, rows, stops_by_id)
 
-                    # [] means remove all stops
-                    RouteStop.objects.filter(
-                        route=route
-                    ).delete()
+        except RouteUpdateError as exc:
+            application_logger.warning(
+                "route_update_failed",
+                requested_by=str(request.user.id),
+                school_id=str(school.id),
+                route_id=str(route.id),
+                reason=str(exc),
+            )
+            return CustomResponse.errorResponse(description=str(exc))
 
-                    # Create new stops
-                    for stop_data in stops:
-
-                        stop = stops_by_id.get(
-                            str(stop_data.get("stop_id"))
-                        )
-
-                        RouteStop.objects.create(
-                            route=route,
-                            stop=stop,
-                            stop_order=int(
-                                stop_data.get("stop_order")
-                            ),
-                            pickup_time=stop_data.get(
-                                "pickup_time"
-                            ),
-                            drop_time=stop_data.get(
-                                "drop_time"
-                            ),
-                            distance_from_previous_stop=(
-                                stop_data.get(
-                                    "distance_from_previous_stop",
-                                    0,
-                                )
-                                or 0
-                            ),
-                            estimated_travel_time=(
-                                stop_data.get(
-                                    "estimated_travel_time"
-                                )
-                            ),
-                        )
-
-        except Exception as e:
-
+        except Exception as exc:
             application_logger.exception(
                 "route_update_failed",
                 requested_by=str(request.user.id),
                 school_id=str(school.id),
                 route_id=str(route.id),
-                reason="route_update_failed",
-                error=str(e),
+                error=str(exc),
             )
-
-            return CustomResponse.errorResponse(
-                description=str(e)
-            )
-
-        # =========================================================
-        # SUCCESS LOG
-        # =========================================================
+            return CustomResponse.errorResponse(description="Failed to update route.")
 
         application_logger.info(
             "route_updated",
@@ -3212,20 +3012,49 @@ class UpdateRouteAPIView(APIView):
             school_id=str(school.id),
             route_id=str(route.id),
             route_code=route.route_code,
-            stops_updated=stops_provided,
+            stops_changes=summary,
         )
 
-        # =========================================================
-        # RESPONSE
-        # =========================================================
+        # Return the route with its stops, so the frontend always has the
+        # current route_stop_id values.
+        route_stops = (
+            RouteStop.objects
+            .filter(route=route)
+            .select_related("stop")
+            .order_by("stop_order")
+        )
 
         return CustomResponse.successResponse(
             description="Route updated successfully.",
             data={
                 "id": str(route.id),
+                "route_name": route.route_name,
+                "route_code": route.route_code,
+                "source": route.source,
+                "destination": route.destination,
+                "shift": route.shift,
+                "status": route.status,
+                "branch_id": str(route.branch_id) if route.branch_id else None,
+                "total_distance": route.total_distance,
+                "estimated_duration": route.estimated_duration,
+                "stops": [
+                    {
+                        "route_stop_id": str(route_stop.id),
+                        "stop_id": str(route_stop.stop_id),
+                        "stop_name": route_stop.stop.stop_name,
+                        "stop_code": route_stop.stop.stop_code,
+                        "stop_type": route_stop.stop.stop_type,
+                        "stop_order": route_stop.stop_order,
+                        "pickup_time": route_stop.pickup_time,
+                        "drop_time": route_stop.drop_time,
+                        "distance_from_previous_stop": route_stop.distance_from_previous_stop,
+                        "estimated_travel_time": route_stop.estimated_travel_time,
+                    }
+                    for route_stop in route_stops
+                ],
+                "changes": summary,     # null when stops were not sent
             },
         )
-
 
 class CreateRouteStopAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
@@ -3572,15 +3401,17 @@ class RouteStopListAPIView(APIView):
                 stop = route_stop.stop
 
                 stops.append({
+                    "route_stop_id": str(route_stop.id),
                     "id": str(stop.id),
+                    "stop_order": route_stop.stop_order,
                     "stop_name": stop.stop_name,
                     "stop_code": stop.stop_code,
                     "latitude": stop.latitude,
                     "longitude": stop.longitude,
                     "address": stop.address,
-                    "stop_type":stop.stop_type,
-                    "pickup_time":stop.pickup_time,
-                    "drop_time":stop.drop_time,
+                    "stop_type": stop.stop_type,
+                    "pickup_time": route_stop.pickup_time,
+                    "drop_time": route_stop.drop_time,
                 })
 
             data = {
@@ -3627,183 +3458,192 @@ class UpdateRouteStopAPIView(APIView):
     required_permission = "route.stop.update"
 
     def put(self, request, route_stop_id):
-
-        school = request.school
-
-        application_logger.info(
-            "route_stop_update_requested",
-            requested_by=str(request.user.id),
-            school_id=str(school.id) if school else None,
-            route_stop_id=str(route_stop_id),
-        )
-
-        if school is None:
-
-            application_logger.warning(
-                "route_stop_update_failed",
-                requested_by=str(request.user.id),
-                route_stop_id=str(route_stop_id),
-                reason="school_not_found",
-            )
-
-            return CustomResponse.errorResponse(
-                description="School not found."
-            )
-
-        route_stop = RouteStop.objects.select_related(
-            "route",
-            "stop",
-        ).filter(
-            id=route_stop_id,
-            route__school=school,
-        ).first()
-
-        if route_stop is None:
-
-            application_logger.warning(
-                "route_stop_update_failed",
-                requested_by=str(request.user.id),
-                school_id=str(school.id),
-                route_stop_id=str(route_stop_id),
-                reason="route_stop_not_found",
-            )
-
-            return CustomResponse.errorResponse(
-                description="Route stop not found."
-            )
-
-        if "stop_id" in request.data:
-
-            stop = Stop.objects.filter(
-                id=request.data.get("stop_id"),
-                school=school,
-            ).first()
-
-            if stop is None:
-
-                application_logger.warning(
-                    "route_stop_update_failed",
-                    requested_by=str(request.user.id),
-                    school_id=str(school.id),
-                    route_stop_id=str(route_stop.id),
-                    stop_id=request.data.get("stop_id"),
-                    reason="stop_not_found",
-                )
-
-                return CustomResponse.errorResponse(
-                    description="Stop not found."
-                )
-
-            if RouteStop.objects.filter(
-                route=route_stop.route,
-                stop=stop,
-            ).exclude(
-                id=route_stop.id,
-            ).exists():
-
-                application_logger.warning(
-                    "route_stop_update_failed",
-                    requested_by=str(request.user.id),
-                    school_id=str(school.id),
-                    route_stop_id=str(route_stop.id),
-                    stop_id=str(stop.id),
-                    reason="route_stop_already_exists",
-                )
-
-                return CustomResponse.errorResponse(
-                    description="Stop is already mapped to this route."
-                )
-
-            route_stop.stop = stop
-
-        if "stop_order" in request.data:
-
-            stop_order = request.data.get("stop_order")
-
-            if RouteStop.objects.filter(
-                route=route_stop.route,
-                stop_order=stop_order,
-            ).exclude(
-                id=route_stop.id,
-            ).exists():
-
-                application_logger.warning(
-                    "route_stop_update_failed",
-                    requested_by=str(request.user.id),
-                    school_id=str(school.id),
-                    route_stop_id=str(route_stop.id),
-                    stop_order=stop_order,
-                    reason="stop_order_already_exists",
-                )
-
-                return CustomResponse.errorResponse(
-                    description="Stop order already exists for this route."
-                )
-
-            route_stop.stop_order = stop_order
-
-        if "pickup_time" in request.data:
-            route_stop.pickup_time = request.data.get("pickup_time") or None
-
-        if "drop_time" in request.data:
-            route_stop.drop_time = request.data.get("drop_time") or None
-
-        if "distance_from_previous_stop" in request.data:
-            route_stop.distance_from_previous_stop = request.data.get(
-                "distance_from_previous_stop"
-            )
-
-        if "estimated_travel_time" in request.data:
-            route_stop.estimated_travel_time = request.data.get(
-                "estimated_travel_time"
-            )
-
         try:
 
-            with transaction.atomic():
+            school = request.school
 
-                route_stop.save()
+            application_logger.info(
+                "route_stop_update_requested",
+                requested_by=str(request.user.id),
+                school_id=str(school.id) if school else None,
+                route_stop_id=str(route_stop_id),
+            )
 
-        except Exception as e:
+            if school is None:
 
-            application_logger.exception(
-                "route_stop_update_failed",
+                application_logger.warning(
+                    "route_stop_update_failed",
+                    requested_by=str(request.user.id),
+                    route_stop_id=str(route_stop_id),
+                    reason="school_not_found",
+                )
+
+                return CustomResponse.errorResponse(
+                    description="School not found."
+                )
+
+            route_stop = RouteStop.objects.select_related(
+                "route",
+                "stop",
+            ).filter(
+                id=route_stop_id,
+                route__school=school,
+            ).first()
+
+            if route_stop is None:
+
+                application_logger.warning(
+                    "route_stop_update_failed",
+                    requested_by=str(request.user.id),
+                    school_id=str(school.id),
+                    route_stop_id=str(route_stop_id),
+                    reason="route_stop_not_found",
+                )
+
+                return CustomResponse.errorResponse(
+                    description="Route stop not found."
+                )
+
+            if "stop_id" in request.data:
+
+                stop = Stop.objects.filter(
+                    id=request.data.get("stop_id"),
+                    school=school,
+                ).first()
+
+                if stop is None:
+
+                    application_logger.warning(
+                        "route_stop_update_failed",
+                        requested_by=str(request.user.id),
+                        school_id=str(school.id),
+                        route_stop_id=str(route_stop.id),
+                        stop_id=request.data.get("stop_id"),
+                        reason="stop_not_found",
+                    )
+
+                    return CustomResponse.errorResponse(
+                        description="Stop not found."
+                    )
+
+                if RouteStop.objects.filter(
+                    route=route_stop.route,
+                    stop=stop,
+                ).exclude(
+                    id=route_stop.id,
+                ).exists():
+
+                    application_logger.warning(
+                        "route_stop_update_failed",
+                        requested_by=str(request.user.id),
+                        school_id=str(school.id),
+                        route_stop_id=str(route_stop.id),
+                        stop_id=str(stop.id),
+                        reason="route_stop_already_exists",
+                    )
+
+                    return CustomResponse.errorResponse(
+                        description="Stop is already mapped to this route."
+                    )
+
+                route_stop.stop = stop
+
+            if "stop_order" in request.data:
+
+                stop_order = request.data.get("stop_order")
+
+                if RouteStop.objects.filter(
+                    route=route_stop.route,
+                    stop_order=stop_order,
+                ).exclude(
+                    id=route_stop.id,
+                ).exists():
+
+                    application_logger.warning(
+                        "route_stop_update_failed",
+                        requested_by=str(request.user.id),
+                        school_id=str(school.id),
+                        route_stop_id=str(route_stop.id),
+                        stop_order=stop_order,
+                        reason="stop_order_already_exists",
+                    )
+
+                    return CustomResponse.errorResponse(
+                        description="Stop order already exists for this route."
+                    )
+
+                route_stop.stop_order = stop_order
+
+            if "pickup_time" in request.data:
+                route_stop.pickup_time = request.data.get("pickup_time") or None
+
+            if "drop_time" in request.data:
+                route_stop.drop_time = request.data.get("drop_time") or None
+
+            if "distance_from_previous_stop" in request.data:
+                route_stop.distance_from_previous_stop = request.data.get(
+                    "distance_from_previous_stop"
+                )
+
+            if "estimated_travel_time" in request.data:
+                route_stop.estimated_travel_time = request.data.get(
+                    "estimated_travel_time"
+                )
+
+            try:
+
+                with transaction.atomic():
+
+                    route_stop.save()
+
+            except Exception as e:
+
+                application_logger.exception(
+                    "route_stop_update_failed",
+                    requested_by=str(request.user.id),
+                    school_id=str(school.id),
+                    route_stop_id=str(route_stop.id),
+                    reason="route_stop_update_failed",
+                    error=str(e),
+                )
+
+                return CustomResponse.errorResponse(
+                    description=str(e),
+                )
+
+            application_logger.info(
+                "route_stop_updated",
                 requested_by=str(request.user.id),
                 school_id=str(school.id),
                 route_stop_id=str(route_stop.id),
-                reason="route_stop_update_failed",
+                route_id=str(route_stop.route.id),
+                stop_id=str(route_stop.stop.id),
+                stop_order=route_stop.stop_order,
+            )
+
+            return CustomResponse.successResponse(
+                description="Route stop updated successfully.",
+                data={
+                    "id": str(route_stop.id),
+                    "route_id": str(route_stop.route.id),
+                    "route_name": route_stop.route.route_name,
+                    "stop_id": str(route_stop.stop.id),
+                    "stop_name": route_stop.stop.stop_name,
+                    "stop_order": route_stop.stop_order,
+                    "pickup_time": route_stop.pickup_time,
+                    "drop_time": route_stop.drop_time,
+                    "distance_from_previous_stop": route_stop.distance_from_previous_stop,
+                    "estimated_travel_time": route_stop.estimated_travel_time,
+                },
+            )
+        except   Exception as e:
+            application_logger.exception(
+                "route_stop_update_failed",
+                requested_by=str(request.user.id),
                 error=str(e),
+
             )
 
-            return CustomResponse.errorResponse(
-                description=str(e),
-            )
-
-        application_logger.info(
-            "route_stop_updated",
-            requested_by=str(request.user.id),
-            school_id=str(school.id),
-            route_stop_id=str(route_stop.id),
-            route_id=str(route_stop.route.id),
-            stop_id=str(route_stop.stop.id),
-            stop_order=route_stop.stop_order,
-        )
-
-        return CustomResponse.successResponse(
-            description="Route stop updated successfully.",
-            data={
-                "id": str(route_stop.id),
-                "route_id": str(route_stop.route.id),
-                "route_name": route_stop.route.route_name,
-                "stop_id": str(route_stop.stop.id),
-                "stop_name": route_stop.stop.stop_name,
-                "stop_order": route_stop.stop_order,
-                "pickup_time": route_stop.pickup_time,
-                "drop_time": route_stop.drop_time,
-                "distance_from_previous_stop": route_stop.distance_from_previous_stop,
-                "estimated_travel_time": route_stop.estimated_travel_time,
-            },
-        )
 
 class CreateVehicleAssignmentAPIView(APIView):
     permission_classes = [IsAuthenticated, HasPermission]
