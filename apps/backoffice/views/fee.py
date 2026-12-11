@@ -13,14 +13,14 @@ from rest_framework.views import APIView
 
 from apps.fee.models import FeeType, FeeTemplateItem, FeeTemplate, FeeCollectionPlan, FeeInstallment, \
     FeeInstallmentItem, LateFeeRule, FeeConcession, StudentFeeAssignment, StudentFee, StudentFeePayment, FeePlan, \
-    FeePlanInstallment, FeePlanGrade, FeeTemplateCollectionPlan, StudentFeeSummary
+    FeePlanInstallment, FeePlanGrade, FeeTemplateCollectionPlan, StudentFeeSummary, StudentFeeInstallmentExtra
 from apps.school.models.school import AcademicYear, Grade, Student
 from shared.helpers.family_zone import parse_uuid
 from shared.helpers.fee_payment import utr_used_by_other_payment, validate_payment_references, REFERENCE_FIELDS, \
     clean_text, receipt_number_in_use, new_collection_number
 from shared.mixins import CustomResponse, CustomPageNumberPagination
 from shared.permissions import HasPermission
-from shared.utils.fee import generate_student_fees
+from shared.utils.fee import generate_student_fees, get_template_plan, _split, regenerate_student_fees
 from shared.utils.logger import application_logger, audit_logger
 from decimal import Decimal, InvalidOperation
 from django.db import transaction, IntegrityError
@@ -2256,217 +2256,211 @@ class UpdateFeeCollectionPlanAPIView(APIView):
                 ),
             )
 
+
+ZERO = Decimal("0.00")
+
+
+def _money(value, label, allow_zero=False):
+    """Decimal with 2 places, or (None, error)."""
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None, f"{label} must be a number."
+    if not number.is_finite():
+        return None, f"{label} must be a number."
+    if number < 0 or (number == 0 and not allow_zero):
+        return None, f"{label} must be {'0 or more' if allow_zero else 'greater than 0'}."
+    return number.quantize(Decimal("0.01")), None
+
+
 class AddFeeCollectionPlansAPIView(APIView):
 
-    permission_classes = [
-        IsAuthenticated,
-        HasPermission,
-    ]
-
+    permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "fee_template.update"
 
-    @transaction.atomic
-    def post(
-        self,
-        request,
-        fee_template_id,
-    ):
-
+    def post(self, request, fee_template_id):
         school = request.school
+        data = request.data
 
         if not school:
+            return CustomResponse.errorResponse(description="School is required.")
+
+        fee_template = (
+            FeeTemplate.objects
+            .select_related("academic_year", "grade")
+            .filter(id=fee_template_id, school=school, is_active=True)
+            .first()
+        )
+        if not fee_template:
+            return CustomResponse.errorResponse(description="Fee template not found.")
+
+        # ---------- plan ids ----------
+        raw_ids = data.get("collection_plan_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
             return CustomResponse.errorResponse(
-                description="School is required.",
+                description="collection_plan_ids must be a non-empty list.",
             )
+
+        plan_ids = []
+        for raw_id in raw_ids:
+            plan_uuid = parse_uuid(raw_id)
+            if plan_uuid is None:
+                return CustomResponse.errorResponse(
+                    description=f"Invalid collection plan id: {raw_id}.",
+                )
+            if plan_uuid not in plan_ids:
+                plan_ids.append(plan_uuid)
+
+        plans = {
+            plan.id: plan
+            for plan in FeeCollectionPlan.objects.filter(
+                id__in=plan_ids, school=school, is_active=True,
+            ).prefetch_related("installments")
+        }
+        missing = [str(plan_id) for plan_id in plan_ids if plan_id not in plans]
+        if missing:
+            return CustomResponse.errorResponse(
+                description="Invalid or inactive collection plan(s): " + ", ".join(missing),
+            )
+
+        # every plan must be usable for fee generation
+        for plan in plans.values():
+            installments = list(plan.installments.all())
+            if not installments:
+                return CustomResponse.errorResponse(
+                    description=f"Collection plan '{plan.name}' has no installments.",
+                )
+            total_percentage = sum((i.allocation_percentage for i in installments), ZERO)
+            if total_percentage != Decimal("100"):
+                return CustomResponse.errorResponse(
+                    description=(
+                        f"Installments of '{plan.name}' total {total_percentage}%. "
+                        "They must total 100%."
+                    ),
+                )
+
+        # ---------- plan charges ----------
+        raw_charges = data.get("plan_charges") or {}
+        if not isinstance(raw_charges, dict):
+            return CustomResponse.errorResponse(description="plan_charges must be an object.")
+
+        charges = {}
+        for raw_id, raw_charge in raw_charges.items():
+            plan_uuid = parse_uuid(raw_id)
+            if plan_uuid not in plans:
+                return CustomResponse.errorResponse(
+                    description=f"plan_charges: {raw_id} is not in collection_plan_ids.",
+                )
+            charge, error = _money(raw_charge, f"Plan charge for '{plans[plan_uuid].name}'", allow_zero=True)
+            if error:
+                return CustomResponse.errorResponse(description=error)
+            charges[plan_uuid] = charge
 
         try:
-            # ---------------------------------------------------------
-            # 1. Validate Fee Template
-            # ---------------------------------------------------------
+            with transaction.atomic():
+                existing = {
+                    mapping.collection_plan_id: mapping
+                    for mapping in FeeTemplateCollectionPlan.objects
+                    .select_for_update()
+                    .filter(fee_template=fee_template, collection_plan_id__in=plan_ids)
+                }
 
-            fee_template = (
-                FeeTemplate.objects
-                .select_related(
-                    "academic_year",
-                    "grade",
-                )
-                .filter(
-                    id=fee_template_id,
-                    school=school,
-                    is_active=True,
-                )
-                .first()
-            )
+                added, charge_updated = [], []
 
-            if not fee_template:
-                return CustomResponse.errorResponse(
-                    description="Fee template not found.",
-                )
+                for plan_id in plan_ids:
+                    mapping = existing.get(plan_id)
 
-            # ---------------------------------------------------------
-            # 2. Get Collection Plan IDs
-            # ---------------------------------------------------------
+                    if mapping is None:
+                        FeeTemplateCollectionPlan.objects.create(
+                            fee_template=fee_template,
+                            collection_plan=plans[plan_id],
+                            plan_charge=charges.get(plan_id, ZERO),
+                        )
+                        added.append(str(plan_id))
+                        continue
 
-            collection_plan_ids = request.data.get(
-                "collection_plan_ids"
-            )
+                    if plan_id not in charges or mapping.plan_charge == charges[plan_id]:
+                        continue
 
-            if not isinstance(
-                collection_plan_ids,
-                list,
-            ) or not collection_plan_ids:
-
-                return CustomResponse.errorResponse(
-                    description=(
-                        "collection_plan_ids must be a "
-                        "non-empty list."
-                    ),
-                )
-
-            # Remove duplicate IDs
-            collection_plan_ids = list(
-                dict.fromkeys(
-                    collection_plan_ids
-                )
-            )
-
-            # ---------------------------------------------------------
-            # 3. Validate Collection Plans
-            # ---------------------------------------------------------
-
-            collection_plans = list(
-                FeeCollectionPlan.objects.filter(
-                    id__in=collection_plan_ids,
-                    school=school,
-                    is_active=True,
-                )
-            )
-
-            found_ids = {
-                str(plan.id)
-                for plan in collection_plans
-            }
-
-            invalid_ids = [
-                str(plan_id)
-                for plan_id in collection_plan_ids
-                if str(plan_id) not in found_ids
-            ]
-
-            if invalid_ids:
-                return CustomResponse.errorResponse(
-                    description=(
-                        "Invalid or inactive collection plan(s): "
-                        + ", ".join(invalid_ids)
-                    ),
-                )
-
-            # ---------------------------------------------------------
-            # 4. Check Existing Plans
-            # ---------------------------------------------------------
-
-            existing_mappings = (
-                FeeTemplateCollectionPlan.objects
-                .filter(
-                    fee_template=fee_template,
-                    collection_plan_id__in=collection_plan_ids,
-                )
-                .select_related("collection_plan")
-            )
-
-            existing_plan_ids = {
-                str(mapping.collection_plan_id)
-                for mapping in existing_mappings
-            }
-
-            # ---------------------------------------------------------
-            # 5. Create New Mappings
-            # ---------------------------------------------------------
-
-            mappings_to_create = []
-
-            for collection_plan in collection_plans:
-
-                if str(collection_plan.id) in existing_plan_ids:
-                    continue
-
-                mappings_to_create.append(
-                    FeeTemplateCollectionPlan(
+                    if StudentFee.objects.filter(
                         fee_template=fee_template,
-                        collection_plan=collection_plan,
-                    )
-                )
-
-            if mappings_to_create:
-                FeeTemplateCollectionPlan.objects.bulk_create(
-                    mappings_to_create
-                )
-
-            # ---------------------------------------------------------
-            # 6. Get All Assigned Plans
-            # ---------------------------------------------------------
-
-            assigned_plans = (
-                FeeCollectionPlan.objects
-                .filter(
-                    template_mappings__fee_template=fee_template,
-                )
-                .order_by("name")
-                .distinct()
-            )
-
-            # ---------------------------------------------------------
-            # 7. Response
-            # ---------------------------------------------------------
-
-            return CustomResponse.successResponse(
-                description=(
-                    "Collection plans added to fee template "
-                    "successfully."
-                ),
-                data={
-                    "fee_template": {
-                        "id": str(
-                            fee_template.id
-                        ),
-                        "name": fee_template.name,
-                    },
-                    "collection_plans": [
-                        {
-                            "id": str(
-                                plan.id
+                        installment__collection_plan_id=plan_id,
+                        is_deleted=False,
+                    ).exists():
+                        transaction.set_rollback(True)
+                        return CustomResponse.errorResponse(
+                            description=(
+                                f"Fees are already generated on '{plans[plan_id].name}' for this "
+                                "template, so its plan charge can't be changed."
                             ),
-                            "name": plan.name,
-                            "plan_type": plan.plan_type,
-                            "plan_type_display": (
-                                plan.get_plan_type_display()
-                            ),
-                            "is_active": plan.is_active,
-                        }
-                        for plan in assigned_plans
-                    ],
-                },
-            )
+                        )
 
+                    mapping.plan_charge = charges[plan_id]
+                    mapping.save(update_fields=["plan_charge", "updated_at"])
+                    charge_updated.append(str(plan_id))
+
+        except IntegrityError:
+            return CustomResponse.errorResponse(
+                description="A collection plan was added at the same time. Please try again.",
+            )
         except Exception as e:
-
             application_logger.exception(
                 "fee_collection_plans_add_to_template_failed",
+                school_id=str(school.id),
+                fee_template_id=str(fee_template.id),
                 error=str(e),
-                fee_template_id=str(
-                    fee_template_id
-                ),
-                school_id=str(
-                    school.id
-                ),
+            )
+            return CustomResponse.errorResponse(
+                description="Failed to add collection plans to fee template.",
             )
 
-            return CustomResponse.errorResponse(
-                description=(
-                    "Failed to add collection plans "
-                    "to fee template."
-                ),
-            )
+        application_logger.info(
+            "fee_collection_plans_added_to_template",
+            school_id=str(school.id),
+            fee_template_id=str(fee_template.id),
+            added=added,
+            charge_updated=charge_updated,
+            user_id=str(request.user.id),
+        )
+
+        # ---------- response: all plans on this template ----------
+        template_total = (
+            FeeTemplateItem.objects.filter(fee_template=fee_template)
+            .aggregate(total=Sum("amount"))["total"]
+            or ZERO
+        )
+
+        mappings = (
+            FeeTemplateCollectionPlan.objects
+            .filter(fee_template=fee_template)
+            .select_related("collection_plan")
+            .order_by("collection_plan__name")
+        )
+
+        return CustomResponse.successResponse(
+            description="Collection plans added to fee template successfully.",
+            data={
+                "fee_template": {
+                    "id": str(fee_template.id),
+                    "name": fee_template.name,
+                    "grade": fee_template.grade.name,
+                    "academic_year": fee_template.academic_year.name,
+                    "template_total": template_total,
+                },
+                "collection_plans": [
+                    {
+                        "id": str(mapping.collection_plan_id),
+                        "name": mapping.collection_plan.name,
+                        "plan_type": mapping.collection_plan.plan_type,
+                        "plan_type_display": mapping.collection_plan.get_plan_type_display(),
+                        "is_active": mapping.collection_plan.is_active,
+                        "plan_charge": mapping.plan_charge,
+                        "plan_total": template_total + mapping.plan_charge,
+                    }
+                    for mapping in mappings
+                ],
+            },
+        )
 
 class CreateFeeInstallmentAPIView(APIView):
 
@@ -2733,89 +2727,142 @@ class UpdateFeeInstallmentAPIView(APIView):
 
 class CreateFeeInstallmentItemAPIView(APIView):
 
-    permission_classes = [
-        IsAuthenticated,
-        HasPermission,
-    ]
-
+    permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "fee_installment_item.create"
 
     def post(self, request):
-
         school = request.school
+        data = request.data
 
-        installment = FeeInstallment.objects.select_related(
-            "collection_plan",
-            "collection_plan__fee_template",
-        ).filter(
-            id=request.data.get("installment_id"),
-            collection_plan__fee_template__school=school,
-        ).first()
+        if not school:
+            return CustomResponse.errorResponse(description="School is required.")
 
+        installment_uuid = parse_uuid(data.get("installment_id"))
+        template_item_uuid = parse_uuid(data.get("fee_template_item_id"))
+
+        if installment_uuid is None:
+            return CustomResponse.errorResponse(description="Valid installment_id is required.")
+        if template_item_uuid is None:
+            return CustomResponse.errorResponse(description="Valid fee_template_item_id is required.")
+
+        installment = (
+            FeeInstallment.objects
+            .select_related("collection_plan")
+            .filter(id=installment_uuid, collection_plan__school=school)
+            .first()
+        )
         if installment is None:
+            return CustomResponse.errorResponse(description="Installment not found.")
 
-            return CustomResponse.errorResponse(
-                description="Installment not found.",
-            )
-
-        fee_template_item = FeeTemplateItem.objects.select_related(
-            "fee_template",
-        ).filter(
-            id=request.data.get("fee_template_item_id"),
-            fee_template__school=school,
-        ).first()
-
+        fee_template_item = (
+            FeeTemplateItem.objects
+            .select_related("fee_template", "fee_type")
+            .filter(id=template_item_uuid, fee_template__school=school)
+            .first()
+        )
         if fee_template_item is None:
+            return CustomResponse.errorResponse(description="Fee template item not found.")
 
+        mapping = FeeTemplateCollectionPlan.objects.filter(
+            fee_template_id=fee_template_item.fee_template_id,
+            collection_plan_id=installment.collection_plan_id,
+        ).first()
+        if mapping is None:
             return CustomResponse.errorResponse(
-                description="Fee template item not found.",
+                description=(
+                    f"Collection plan '{installment.collection_plan.name}' is not added to "
+                    f"fee template '{fee_template_item.fee_template.name}'."
+                ),
             )
 
-        if (
-            installment.collection_plan.fee_template_id
-            != fee_template_item.fee_template_id
-        ):
+        amount, error = _money(data.get("amount"), "Amount")
+        if error:
+            return CustomResponse.errorResponse(description=error)
 
-            return CustomResponse.errorResponse(
-                description="Fee template mismatch.",
+        # cap: this fee type's total over the plan's installments
+        template_total = (
+            FeeTemplateItem.objects.filter(fee_template_id=fee_template_item.fee_template_id)
+            .aggregate(total=Sum("amount"))["total"]
+            or ZERO
+        )
+        charge_share = (
+            (mapping.plan_charge * fee_template_item.amount / template_total).quantize(Decimal("0.01"))
+            if template_total else ZERO
+        )
+        item_limit = fee_template_item.amount + charge_share
+
+        try:
+            with transaction.atomic():
+                # lock this fee type's items in the plan so two requests can't both pass the cap
+                plan_items = list(
+                    FeeInstallmentItem.objects
+                    .select_for_update()
+                    .filter(
+                        fee_template_item=fee_template_item,
+                        installment__collection_plan_id=installment.collection_plan_id,
+                    )
+                )
+
+                if any(item.installment_id == installment.id for item in plan_items):
+                    return CustomResponse.errorResponse(
+                        description="Fee installment item already exists.",
+                    )
+
+                already_allocated = sum((item.amount for item in plan_items), ZERO)
+                if already_allocated + amount > item_limit:
+                    return CustomResponse.errorResponse(
+                        description=(
+                            f"'{fee_template_item.fee_type.name}' can be at most {item_limit} across "
+                            f"'{installment.collection_plan.name}'. Already allocated "
+                            f"{already_allocated}, remaining {item_limit - already_allocated}."
+                        ),
+                    )
+
+                item = FeeInstallmentItem.objects.create(
+                    installment=installment,
+                    fee_template_item=fee_template_item,
+                    amount=amount,
+                )
+
+        except IntegrityError:
+            return CustomResponse.errorResponse(description="Fee installment item already exists.")
+        except Exception as e:
+            application_logger.exception(
+                "fee_installment_item_create_failed",
+                school_id=str(school.id),
+                installment_id=str(installment.id),
+                fee_template_item_id=str(fee_template_item.id),
+                error=str(e),
             )
+            return CustomResponse.errorResponse(description="Failed to create fee installment item.")
 
-        if FeeInstallmentItem.objects.filter(
-            installment=installment,
-            fee_template_item=fee_template_item,
-        ).exists():
-
-            return CustomResponse.errorResponse(
-                description="Fee installment item already exists.",
-            )
-
-        amount = request.data.get("amount")
-
-        if amount in [None, ""]:
-
-            return CustomResponse.errorResponse(
-                description="Amount is required.",
-            )
-
-        item = FeeInstallmentItem.objects.create(
-
-            installment=installment,
-
-            fee_template_item=fee_template_item,
-
-            amount=amount,
-
+        application_logger.info(
+            "fee_installment_item_created",
+            school_id=str(school.id),
+            installment_item_id=str(item.id),
+            installment_id=str(installment.id),
+            fee_template_item_id=str(fee_template_item.id),
+            amount=str(amount),
+            user_id=str(request.user.id),
         )
 
         return CustomResponse.successResponse(
-
             description="Fee installment item created successfully.",
-
             data={
                 "id": str(item.id),
+                "installment_id": str(installment.id),
+                "installment_name": installment.name,
+                "collection_plan_id": str(installment.collection_plan_id),
+                "collection_plan_name": installment.collection_plan.name,
+                "fee_template_id": str(fee_template_item.fee_template_id),
+                "fee_template_item_id": str(fee_template_item.id),
+                "fee_type": fee_template_item.fee_type.name,
+                "amount": item.amount,
+                "allocated_for_fee_type": already_allocated + amount,
+                "limit_for_fee_type": item_limit,
             },
-
         )
+
 
 class FeeInstallmentItemListAPIView(APIView):
 
@@ -3765,72 +3812,356 @@ class UpdateFeeConcessionAPIView(APIView):
             description="Fee concession updated successfully.",
         )
 
+class AssignmentError(Exception):
+    pass
+
+
+def _decimal(value, label):
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise AssignmentError(f"{label} must be a number.")
+    if not number.is_finite() or number <= 0:
+        raise AssignmentError(f"{label} must be greater than 0.")
+    return number.quantize(Decimal("0.01"))
+
+
+def apply_assignment_options(assignment, data, school):
+    """Only keys present in data are changed."""
+    fee_template = assignment.fee_template
+
+    # ---------- collection plan ----------
+    if "collection_plan_id" in data:
+        plan = None
+        if data.get("collection_plan_id"):
+            plan_uuid = parse_uuid(data.get("collection_plan_id"))
+            if plan_uuid is None:
+                raise AssignmentError("Invalid collection_plan_id.")
+            plan = FeeCollectionPlan.objects.filter(id=plan_uuid, school=school).first()
+            if plan is None:
+                raise AssignmentError("Collection plan not found.")
+            try:
+                get_template_plan(fee_template, plan)
+            except ValueError as exc:
+                raise AssignmentError(str(exc))
+
+        if plan != assignment.collection_plan:
+            StudentFeeInstallmentExtra.all_objects.filter(assignment=assignment).delete()
+        assignment.collection_plan = plan
+
+    # ---------- concession ----------
+    if data.get("concession_id") and data.get("custom_concession"):
+        raise AssignmentError("Send either concession_id or custom_concession, not both.")
+
+    if "concession_id" in data:
+        if data.get("concession_id"):
+            concession_uuid = parse_uuid(data.get("concession_id"))
+            concession = FeeConcession.objects.filter(id=concession_uuid, school=school).first() if concession_uuid else None
+            if concession is None:
+                raise AssignmentError("Concession not found.")
+            assignment.concession = concession
+            assignment.custom_concession_type = None
+            assignment.custom_concession_value = None
+            assignment.concession_reason = None
+        else:
+            assignment.concession = None
+
+    if "custom_concession" in data:
+        custom = data.get("custom_concession")
+        if not custom:
+            assignment.custom_concession_type = None
+            assignment.custom_concession_value = None
+            assignment.concession_reason = None
+        else:
+            if not isinstance(custom, dict):
+                raise AssignmentError("custom_concession must be an object.")
+
+            kind = custom.get("type")
+            if kind not in StudentFeeAssignment.CustomConcessionType.values:
+                raise AssignmentError("custom_concession.type must be FLAT or PERCENTAGE.")
+
+            value = _decimal(custom.get("value"), "custom_concession.value")
+            if kind == "PERCENTAGE" and value > 100:
+                raise AssignmentError("Percentage concession can't be more than 100.")
+
+            reason = str(custom.get("reason") or "").strip()
+            if not reason:
+                raise AssignmentError("custom_concession.reason is required.")
+
+            assignment.concession = None
+            assignment.custom_concession_type = kind
+            assignment.custom_concession_value = value
+            assignment.concession_reason = reason[:255]
+
+    assignment.save()
+
+    # ---------- installment extras (full list each time) ----------
+    if "installment_extras" in data:
+        extras = data.get("installment_extras") or []
+        if not isinstance(extras, list):
+            raise AssignmentError("installment_extras must be a list.")
+        if extras and not assignment.collection_plan:
+            raise AssignmentError("Choose a collection plan before adding installment extras.")
+
+        plan_installments = (
+            {i.id: i for i in assignment.collection_plan.installments.all()}
+            if assignment.collection_plan else {}
+        )
+
+        rows, seen = [], set()
+        for index, extra in enumerate(extras, start=1):
+            if not isinstance(extra, dict):
+                raise AssignmentError(f"Extra {index}: invalid data.")
+
+            installment = plan_installments.get(parse_uuid(extra.get("installment_id")))
+            if installment is None:
+                raise AssignmentError(f"Extra {index}: installment not found in the selected plan.")
+            if installment.id in seen:
+                raise AssignmentError(f"Extra {index}: same installment sent twice.")
+            seen.add(installment.id)
+
+            amount = _decimal(extra.get("amount"), f"Extra {index}: amount")
+
+            reason = str(extra.get("reason") or "").strip()
+            if not reason:
+                raise AssignmentError(f"Extra {index}: reason is required.")
+
+            rows.append(StudentFeeInstallmentExtra(
+                assignment=assignment,
+                installment=installment,
+                amount=amount,
+                reason=reason[:255],
+            ))
+
+        StudentFeeInstallmentExtra.all_objects.filter(assignment=assignment).delete()
+        StudentFeeInstallmentExtra.objects.bulk_create(rows)
+
+
+def assignment_data(assignment):
+    plan = assignment.collection_plan
+    template_total = sum(
+        (item.amount for item in FeeTemplateItem.objects.filter(fee_template=assignment.fee_template)),
+        Decimal("0.00"),
+    )
+
+    plan_data = None
+    if plan:
+        mapping = FeeTemplateCollectionPlan.objects.filter(
+            fee_template=assignment.fee_template, collection_plan=plan,
+        ).first()
+        plan_charge = mapping.plan_charge if mapping else Decimal("0.00")
+        plan_total = template_total + plan_charge
+        extras = {e.installment_id: e for e in assignment.installment_extras.all()}
+        installments = list(plan.installments.order_by("order", "due_date"))
+        amounts = _split(plan_total, [i.allocation_percentage for i in installments])
+
+        plan_data = {
+            "id": str(plan.id),
+            "name": plan.name,
+            "plan_type": plan.plan_type,
+            "template_total": template_total,
+            "plan_charge": plan_charge,
+            "plan_total": plan_total,
+            "installments": [
+                {
+                    "id": str(i.id),
+                    "name": i.name,
+                    "order": i.order,
+                    "due_date": i.due_date,
+                    "allocation_percentage": i.allocation_percentage,
+                    "amount": amount,
+                    "extra_amount": extras[i.id].amount if i.id in extras else Decimal("0.00"),
+                    "extra_reason": extras[i.id].reason if i.id in extras else None,
+                    "student_amount": amount + (extras[i.id].amount if i.id in extras else Decimal("0.00")),
+                }
+                for i, amount in zip(installments, amounts)
+            ],
+        }
+
+    return {
+        "id": str(assignment.id),
+        "student_id": str(assignment.student_id),
+        "fee_template_id": str(assignment.fee_template_id),
+        "collection_plan": plan_data,
+        "concession": (
+            {
+                "id": str(assignment.concession_id),
+                "name": assignment.concession.name,
+                "type": assignment.concession.concession_type,
+                "value": assignment.concession.value,
+            }
+            if assignment.concession_id else None
+        ),
+        "custom_concession": (
+            {
+                "type": assignment.custom_concession_type,
+                "value": assignment.custom_concession_value,
+                "reason": assignment.concession_reason,
+            }
+            if assignment.custom_concession_type else None
+        ),
+    }
 class CreateStudentFeeAssignmentAPIView(APIView):
+    """
+    POST backoffice/student-fee-assignments/create
+    {
+      "student_id": "...", "fee_template_id": "...",
+      "collection_plan_id": "...",                         optional
+      "concession_id": "...",                              optional
+      "custom_concession": {"type": "FLAT", "value": 3700, "reason": "Single parent"},   optional
+      "installment_extras": [{"installment_id": "...", "amount": 1500, "reason": "Excursion"}]   optional
+    }
+    """
 
-    permission_classes = [
-        IsAuthenticated,
-        HasPermission,
-    ]
-
+    permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "student_fee_assignment.create"
 
     def post(self, request):
-
         school = request.school
+        data = request.data
 
-        student = Student.objects.filter(
-            id=request.data.get(
-                "student_id",
-            ),
-            school=school,
-        ).first()
+        if school is None:
+            return CustomResponse.errorResponse(description="School is required.")
 
+        student_uuid = parse_uuid(data.get("student_id"))
+        template_uuid = parse_uuid(data.get("fee_template_id"))
+        if student_uuid is None or template_uuid is None:
+            return CustomResponse.errorResponse(description="Valid student_id and fee_template_id are required.")
+
+        student = Student.objects.filter(id=student_uuid, school=school).first()
         if student is None:
+            return CustomResponse.errorResponse(description="Student not found.")
 
-            return CustomResponse.errorResponse(
-                description="Student not found.",
-            )
-
-        fee_template = FeeTemplate.objects.filter(
-            id=request.data.get(
-                "fee_template_id",
-            ),
-            school=school,
-        ).first()
-
+        fee_template = FeeTemplate.objects.filter(id=template_uuid, school=school).first()
         if fee_template is None:
+            return CustomResponse.errorResponse(description="Fee template not found.")
 
+        if student.grade_id != fee_template.grade_id:
+            return CustomResponse.errorResponse(description="This fee template is for another grade.")
+
+        if StudentFeeAssignment.objects.filter(student=student, fee_template=fee_template).exists():
             return CustomResponse.errorResponse(
-                description="Fee template not found.",
+                description="Fee template already assigned. Use the update API to change it.",
             )
 
-        if StudentFeeAssignment.objects.filter(
-            student=student,
-            fee_template=fee_template,
-        ).exists():
+        try:
+            with transaction.atomic():
+                assignment = StudentFeeAssignment.objects.create(
+                    student=student,
+                    fee_template=fee_template,
+                    assigned_by=request.user,
+                )
+                apply_assignment_options(assignment, data, school)
 
-            return CustomResponse.errorResponse(
-                description="Fee template already assigned.",
+        except AssignmentError as exc:
+            return CustomResponse.errorResponse(description=str(exc))
+
+        except Exception as e:
+            application_logger.exception(
+                "student_fee_assignment_create_failed",
+                school_id=str(school.id),
+                student_id=str(student.id),
+                fee_template_id=str(fee_template.id),
+                error=str(e),
             )
+            return CustomResponse.errorResponse(description="Failed to assign fee template.")
 
-        assignment = StudentFeeAssignment.objects.create(
-
-            student=student,
-
-            fee_template=fee_template,
-
-            assigned_by=request.user,
-
+        application_logger.info(
+            "student_fee_assignment_created",
+            school_id=str(school.id),
+            assignment_id=str(assignment.id),
+            student_id=str(student.id),
+            collection_plan_id=str(assignment.collection_plan_id) if assignment.collection_plan_id else None,
+            custom_concession=bool(assignment.custom_concession_type),
+            assigned_by=str(request.user.id),
         )
 
         return CustomResponse.successResponse(
-
             description="Fee template assigned successfully.",
+            data=assignment_data(assignment),
+        )
 
-            data={
-                "id": str(assignment.id),
-            },
 
+
+class UpdateStudentFeeAssignmentAPIView(APIView):
+    """
+    PUT backoffice/student-fee-assignments/<assignment_id>
+    Send only what changes:
+      "collection_plan_id": "..." | null       (changing plan removes old extras)
+      "concession_id": "..." | null
+      "custom_concession": {...} | null
+      "installment_extras": [...]              (full list; [] removes all)
+    Fees already generated + nothing paid -> regenerated.
+    Any payment -> refused.
+    """
+
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "student_fee_assignment.update"
+
+    EDITABLE = {"collection_plan_id", "concession_id", "custom_concession", "installment_extras"}
+
+    def put(self, request, assignment_id):
+        school = request.school
+        data = request.data
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School is required.")
+        if not data:
+            return CustomResponse.errorResponse(description="Nothing to update.")
+
+        invalid = set(data.keys()) - self.EDITABLE
+        if invalid:
+            return CustomResponse.errorResponse(
+                description=f"Fields cannot be updated: {', '.join(sorted(invalid))}.",
+            )
+
+        try:
+            with transaction.atomic():
+                assignment = (
+                    StudentFeeAssignment.objects
+                    .select_for_update(of=("self",))           # joins nullable FKs
+                    .select_related("student", "fee_template", "collection_plan", "concession")
+                    .filter(id=assignment_id, student__school=school)
+                    .first()
+                )
+                if assignment is None:
+                    return CustomResponse.errorResponse(description="Fee assignment not found.")
+
+                apply_assignment_options(assignment, data, school)
+
+                try:
+                    regenerated = regenerate_student_fees(assignment)
+                except ValueError as exc:
+                    raise AssignmentError(str(exc))
+
+        except AssignmentError as exc:
+            return CustomResponse.errorResponse(description=str(exc))
+
+        except Exception as e:
+            application_logger.exception(
+                "student_fee_assignment_update_failed",
+                school_id=str(school.id),
+                assignment_id=str(assignment_id),
+                error=str(e),
+            )
+            return CustomResponse.errorResponse(description="Failed to update fee assignment.")
+
+        application_logger.info(
+            "student_fee_assignment_updated",
+            school_id=str(school.id),
+            assignment_id=str(assignment.id),
+            student_id=str(assignment.student_id),
+            fields=sorted(data.keys()),
+            fees_regenerated=regenerated is not None,
+            updated_by=str(request.user.id),
+        )
+
+        return CustomResponse.successResponse(
+            description=(
+                "Fee assignment updated and fees regenerated."
+                if regenerated is not None else "Fee assignment updated."
+            ),
+            data={**assignment_data(assignment), "fees_regenerated": regenerated is not None},
         )
 
 class StudentFeeAssignmentListAPIView(APIView):
@@ -4203,6 +4534,7 @@ class StudentFeeListAPIView(APIView):
                 "total_pending": totals["total_pending"],
                 "pending_fee_count": totals["pending_fee_count"],
             }
+
 
             # -------------------------------------------------
             # Pagination (page past the end -> empty list)
@@ -4613,6 +4945,8 @@ class GenerateStudentFeesAPIView(APIView):
                 assignment.student_id: assignment.concession
                 for assignment in StudentFeeAssignment.objects.select_related(
                     "concession",
+                    "collection_plan",
+
                 ).filter(
                     fee_template=fee_template,
                     student_id__in=[student.id for student in batch],

@@ -323,18 +323,29 @@ class StudentFee(AuditModel):
         null=True,
         blank=True,
     )
+    installment = models.ForeignKey(
+        "FeeInstallment",
+        on_delete=models.PROTECT,  # plan installments can't be deleted under generated fees
+        null=True,
+        blank=True,
+        related_name="student_fees",
+    )
 
     class Meta:
         db_table = "student_fees"
 
         constraints = [
+            # no plan -> one row per fee type (same as today)
             models.UniqueConstraint(
-                fields=[
-                    "student",
-                    "fee_template",
-                    "fee_type",
-                ],
+                fields=["student", "fee_template", "fee_type"],
+                condition=models.Q(installment__isnull=True),
                 name="unique_student_fee",
+            ),
+            # plan -> one row per fee type per installment
+            models.UniqueConstraint(
+                fields=["student", "installment", "fee_type"],
+                condition=models.Q(installment__isnull=False),
+                name="unique_student_installment_fee",
             ),
         ]
 
@@ -737,6 +748,11 @@ class FeeTemplateCollectionPlan(AuditModel):
         default=uuid.uuid4,
         editable=False,
     )
+    plan_charge = models.DecimalField(  # extra for choosing this plan on this template
+        max_digits=12,
+        decimal_places=2,
+        default=0,
+    )
 
     fee_template = models.ForeignKey(
         FeeTemplate,
@@ -1025,6 +1041,35 @@ class StudentFeeAssignment(AuditModel):
 
     all_objects = models.Manager()
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    class CustomConcessionType(models.TextChoices):
+        FLAT = "FLAT", "Flat amount"
+        PERCENTAGE = "PERCENTAGE", "Percentage"
+
+    collection_plan = models.ForeignKey(
+        FeeCollectionPlan,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="student_assignments",
+    )
+    custom_concession_type = models.CharField(
+        max_length=20,
+        choices=CustomConcessionType.choices,
+        null=True,
+        blank=True,
+    )
+    custom_concession_value = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    concession_reason = models.CharField(
+        max_length=255,
+        null=True,
+        blank=True,
+    )
 
 
     student = models.ForeignKey(
@@ -1378,3 +1423,33 @@ class SchoolPaymentGateway(AuditModel):
             models.Index(fields=["gateway",]),
             models.Index(fields=["is_active",]),
             models.Index(fields=["school","is_active",]),]
+
+
+
+class StudentFeeInstallmentExtra(AuditModel):
+    objects = SoftDeleteManager()
+    all_objects = models.Manager()
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    assignment = models.ForeignKey(
+        StudentFeeAssignment,
+        on_delete=models.CASCADE,
+        related_name="installment_extras",
+    )
+    installment = models.ForeignKey(
+        FeeInstallment,
+        on_delete=models.PROTECT,
+        related_name="student_extras",
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    reason = models.CharField(max_length=255)
+
+    class Meta:
+        db_table = "student_fee_installment_extras"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["assignment", "installment"],
+                name="unique_student_installment_extra",
+            ),
+        ]
