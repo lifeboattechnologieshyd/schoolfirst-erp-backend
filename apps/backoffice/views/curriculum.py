@@ -75,6 +75,14 @@ def soft_delete_record(obj):
     obj.is_deleted = True
     obj.save(update_fields=["is_deleted"])
 
+def refresh_total_lessons(subject):
+    if subject is None:
+        return
+    subject.total_lessons = CurriculumLesson.objects.filter(
+        subject=subject, is_deleted=False
+    ).count()
+    subject.save(update_fields=["total_lessons"])
+
 
 class CurriculumListAPIView(APIView):
 
@@ -1070,35 +1078,43 @@ class CurriculumLessonCreateAPIView(APIView):
         try:
             data = request.data
 
-            error = validate_required_fields(
-                data,
-                ["subject_id", "grade_id", "title"]
-            )
-
+            error = validate_required_fields(data, ["subject_id", "title"])
             if error:
-                return CustomResponse.errorResponse(
-                    description=error
-                )
+                return CustomResponse.errorResponse(description=error)
 
-            subject = validate_parent(
-                CurriculumSubject,
-                data.get("subject_id")
-            )
-
+            subject = CurriculumSubject.objects.select_related("grade").filter(
+                id=data.get("subject_id"), is_deleted=False
+            ).first()
             if not subject:
+                return CustomResponse.errorResponse(description="Subject not found.")
+
+            # grade always comes from the subject
+            grade = subject.grade
+            if data.get("grade_id") and str(data.get("grade_id")) != str(subject.grade_id):
                 return CustomResponse.errorResponse(
-                    description="Subject not found."
+                    description="Selected subject does not belong to the selected grade."
                 )
 
-            grade = validate_parent(
-                Grades,
-                data.get("grade_id")
-            )
-
-            if not grade:
+            title = str(data.get("title")).strip()
+            if CurriculumLesson.objects.filter(
+                    subject=subject, title__iexact=title, is_deleted=False
+            ).exists():
                 return CustomResponse.errorResponse(
-                    description="Grade not found."
+                    description="A lesson with this title already exists in this subject."
                 )
+
+            lesson_status = (data.get("status") or CurriculumLesson.Status.DRAFT).upper()
+            if lesson_status not in CurriculumLesson.Status.values:
+                return CustomResponse.errorResponse(
+                    description="status must be DRAFT, PUBLISHED or ARCHIVED."
+                )
+
+            serial_number = data.get("serial_number")
+            if serial_number in (None, ""):
+                serial_number = (
+                                        CurriculumLesson.objects.filter(subject=subject, is_deleted=False)
+                                        .aggregate(m=Max("serial_number"))["m"] or 0
+                                ) + 1
             content, error = validate_lesson_content(
                 data.get("content_format") or CurriculumLesson.ContentFormat.PAGES,
                 data.get("pdf_url"),
@@ -1119,9 +1135,9 @@ class CurriculumLessonCreateAPIView(APIView):
                 content_format=content["content_format"],
                 pdf_url=content["pdf_url"],
                 total_pages=content["total_pages"],
-                serial_number=data.get("serial_number", 1),
-                status=data.get("status", "DRAFT"),
-                is_active=data.get("is_active", True)
+                serial_number=serial_number,
+                status=lesson_status,
+                is_active=data.get("is_active", True),
             )
 
             # Update total lessons count
@@ -1159,6 +1175,9 @@ class CurriculumLessonCreateAPIView(APIView):
                 description="Unable to create lesson."
             )
 
+
+
+
 class CurriculumLessonUpdateAPIView(APIView):
 
     permission_classes = [IsAuthenticated, HasPermission]
@@ -1166,65 +1185,115 @@ class CurriculumLessonUpdateAPIView(APIView):
 
     def put(self, request, lesson_id):
         try:
-            lesson = get_active_record(
-                CurriculumLesson,
-                lesson_id
-            )
+            lesson = CurriculumLesson.objects.select_related(
+                "subject", "grade"
+            ).filter(id=lesson_id, is_deleted=False).first()
 
             if not lesson:
-                return CustomResponse.errorResponse(
-                    description="Lesson not found."
-                )
+                return CustomResponse.errorResponse(description="Lesson not found.")
 
             data = request.data
+            old_subject = lesson.subject
 
+            # --------------------------------------------------
+            # Subject (grade always follows the subject)
+            # --------------------------------------------------
             if "subject_id" in data:
-                subject = validate_parent(
-                    CurriculumSubject,
-                    data.get("subject_id")
-                )
+                subject = CurriculumSubject.objects.select_related("grade").filter(
+                    id=data.get("subject_id"), is_deleted=False
+                ).first()
 
                 if not subject:
-                    return CustomResponse.errorResponse(
-                        description="Subject not found."
-                    )
+                    return CustomResponse.errorResponse(description="Subject not found.")
 
                 lesson.subject = subject
+                lesson.grade = subject.grade
 
-            if "grade_id" in data:
-                grade = validate_parent(
-                    Grades,
-                    data.get("grade_id")
+            if data.get("grade_id") and str(data.get("grade_id")) != str(lesson.subject.grade_id):
+                return CustomResponse.errorResponse(
+                    description="Selected subject does not belong to the selected grade."
                 )
 
-                if not grade:
+            subject_changed = lesson.subject_id != old_subject.id
+
+            # --------------------------------------------------
+            # Title (unique within the subject, ignoring itself)
+            # --------------------------------------------------
+            if "title" in data:
+                title = str(data.get("title") or "").strip()
+
+                if not title:
+                    return CustomResponse.errorResponse(description="Title is required.")
+
+                if len(title) > 200:
                     return CustomResponse.errorResponse(
-                        description="Grade not found."
+                        description="title must be at most 200 characters."
                     )
 
-                lesson.grade = grade
+                lesson.title = title
 
-            allowed_fields = [
-                "title",
-                "description",
-                "thumbnail_image",
-                "estimated_duration",
-                "serial_number",
-                "status",
-                "is_active",
-            ]
+            if ("title" in data or subject_changed) and CurriculumLesson.objects.filter(
+                subject_id=lesson.subject_id,
+                title__iexact=lesson.title,
+                is_deleted=False,
+            ).exclude(id=lesson.id).exists():
+                return CustomResponse.errorResponse(
+                    description="A lesson with this title already exists in this subject."
+                )
 
-            for field in allowed_fields:
+            # --------------------------------------------------
+            # Status
+            # --------------------------------------------------
+            if "status" in data:
+                lesson_status = str(data.get("status") or "").upper()
+
+                if lesson_status not in CurriculumLesson.Status.values:
+                    return CustomResponse.errorResponse(
+                        description="status must be DRAFT, PUBLISHED or ARCHIVED."
+                    )
+
+                lesson.status = lesson_status
+
+            # --------------------------------------------------
+            # Serial number (moved to a new subject without one
+            # -> placed after the last lesson there)
+            # --------------------------------------------------
+            if data.get("serial_number") not in (None, ""):
+                try:
+                    serial_number = int(data.get("serial_number"))
+                except (TypeError, ValueError):
+                    return CustomResponse.errorResponse(
+                        description="serial_number must be a whole number."
+                    )
+
+                if serial_number < 1:
+                    return CustomResponse.errorResponse(
+                        description="serial_number must be 1 or more."
+                    )
+
+                lesson.serial_number = serial_number
+
+            elif subject_changed:
+                lesson.serial_number = (
+                    CurriculumLesson.objects.filter(
+                        subject_id=lesson.subject_id, is_deleted=False
+                    ).exclude(id=lesson.id)
+                    .aggregate(m=Max("serial_number"))["m"] or 0
+                ) + 1
+
+            # --------------------------------------------------
+            # Simple fields
+            # --------------------------------------------------
+            for field in ["description", "thumbnail_image", "estimated_duration", "is_active"]:
                 if field in data:
-                    setattr(
-                        lesson,
-                        field,
-                        data.get(field)
-                    )
+                    setattr(lesson, field, data.get(field))
+
+            # --------------------------------------------------
+            # Content format / PDF
+            # --------------------------------------------------
             if any(field in data for field in ("content_format", "pdf_url", "total_pages")):
                 page_count = CurriculumLessonPage.objects.filter(
-                    lesson=lesson,
-                    is_deleted=False,
+                    lesson=lesson, is_deleted=False
                 ).count()
 
                 content, error = validate_lesson_content(
@@ -1241,7 +1310,15 @@ class CurriculumLessonUpdateAPIView(APIView):
                 lesson.pdf_url = content["pdf_url"]
                 lesson.total_pages = content["total_pages"]
 
-            lesson.save()
+            # --------------------------------------------------
+            # Save + recount both subjects if moved
+            # --------------------------------------------------
+            with transaction.atomic():
+                lesson.save()
+
+                if subject_changed:
+                    refresh_total_lessons(old_subject)
+                    refresh_total_lessons(lesson.subject)
 
             return CustomResponse.successResponse(
                 data={
@@ -1255,6 +1332,8 @@ class CurriculumLessonUpdateAPIView(APIView):
                     "thumbnail_image": lesson.thumbnail_image,
                     "estimated_duration": lesson.estimated_duration,
                     "total_pages": lesson.total_pages,
+                    "content_format": lesson.content_format,
+                    "pdf_url": lesson.pdf_url,
                     "serial_number": lesson.serial_number,
                     "status": lesson.status,
                     "is_active": lesson.is_active,
@@ -1263,12 +1342,8 @@ class CurriculumLessonUpdateAPIView(APIView):
             )
 
         except Exception:
-            application_logger.exception(
-                "Error updating curriculum lesson"
-            )
-            return CustomResponse.errorResponse(
-                description="Unable to update lesson."
-            )
+            application_logger.exception("Error updating curriculum lesson")
+            return CustomResponse.errorResponse(description="Unable to update lesson.")
 
 class CurriculumLessonDeleteAPIView(APIView):
 
