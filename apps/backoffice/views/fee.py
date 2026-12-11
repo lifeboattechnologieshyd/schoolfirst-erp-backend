@@ -4941,12 +4941,11 @@ class GenerateStudentFeesAPIView(APIView):
             # Concession per student (StudentFeeAssignment)
             # --------------------------------------------------
 
-            concession_by_student = {
-                assignment.student_id: assignment.concession
+            assignment_by_student = {
+                assignment.student_id: assignment
                 for assignment in StudentFeeAssignment.objects.select_related(
                     "concession",
                     "collection_plan",
-
                 ).filter(
                     fee_template=fee_template,
                     student_id__in=[student.id for student in batch],
@@ -4968,7 +4967,7 @@ class GenerateStudentFeesAPIView(APIView):
                     created_fees = generate_student_fees(
                         student=student,
                         fee_template=fee_template,
-                        concession=concession_by_student.get(student.id),
+                        assignment=assignment_by_student.get(student.id),
                     )
 
                     if created_fees:

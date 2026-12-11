@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "f25df57f-a5e2-4ead-b58c-f68d16557acf",
+    "_postman_id": "c65e10fa-267e-4f98-a722-03dcfb4b5547",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -12619,6 +12619,37 @@
           }
         },
         {
+          "name": "Update Student Fee Assignment [PUT]",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/student-fee-assignments/:assignment_id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "student-fee-assignments",
+                ":assignment_id"
+              ],
+              "variable": [
+                {
+                  "key": "assignment_id",
+                  "value": "{{assignmentId}}"
+                }
+              ]
+            },
+            "description": "View: UpdateStudentFeeAssignmentAPIView (apps.backoffice.views.fee)\nPermission: student_fee_assignment.update\nPUT backoffice/student-fee-assignments/<assignment_id>\nSend only what changes:\n  \"collection_plan_id\": \"...\" | null       (changing plan removes old extras)\n  \"concession_id\": \"...\" | null\n  \"custom_concession\": {...} | null\n  \"installment_extras\": [...]              (full list; [] removes all)\nFees already generated + nothing paid -> regenerated.\nAny payment -> refused.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
           "name": "Student Fee Assignment List [GET]",
           "request": {
             "method": "GET",
@@ -21916,6 +21947,11 @@
       "type": "string"
     },
     {
+      "key": "assignmentId",
+      "value": "",
+      "type": "string"
+    },
+    {
       "key": "studentFeeId",
       "value": "",
       "type": "string"
@@ -21977,11 +22013,6 @@
     },
     {
       "key": "submissionId",
-      "value": "",
-      "type": "string"
-    },
-    {
-      "key": "assignmentId",
       "value": "",
       "type": "string"
     },
