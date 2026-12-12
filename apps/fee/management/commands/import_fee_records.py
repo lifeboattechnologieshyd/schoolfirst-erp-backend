@@ -79,6 +79,7 @@ from shared.utils.fee import generate_student_fees, get_template_plan, refresh_s
 IST = ZoneInfo("Asia/Kolkata")
 ZERO = Decimal("0.00")
 OTHER_TEMPLATE_NAME = "OTHER CHARGES"
+EXCESS_FEE_TYPE = "EXCESS FEE PAID"
 CONCESSION_WORDS = ("CONCESSION", "SHAMARY", "STAFF", "PERSONAL", "SPONSOR")
 
 
@@ -105,6 +106,9 @@ class Command(BaseCommand):
         parser.add_argument("--receipt-map",
                             help="School's list: Receipt No. | Admission Number | Full Name | Class (.xlsx)")
         parser.add_argument("--student-map", help="CSV: sheet_name,class,admission_number (manual matches)")
+        parser.add_argument("--overrides",
+                            help="CSV: admission_number,mode,concession_type,concession_value,reason "
+                                 "(mode A/B/C; concession_type FLAT/PERCENTAGE/NONE; empty = use the sheets)")
         parser.add_argument("--grade-map", help="Override class -> ERP grade name, e.g. 'PP1=Nursery,PP2=LKG'")
         parser.add_argument("--setup-structure", action="store_true",
                             help="Create tuition fee type, templates, MODE-A/B/C plans and plan charges if missing")
@@ -248,6 +252,37 @@ class Command(BaseCommand):
                         raise CommandError(f"--student-map: admission number {adm} not found.")
                     key = (normal_name(row.get("sheet_name")), (row.get("class") or "").strip().upper())
                     self.manual[key] = student
+
+        self.overrides = {}
+        if self.opts.get("overrides"):
+            with open(self.opts["overrides"], newline="", encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    adm = (row.get("admission_number") or "").strip().upper()
+                    if not adm:
+                        continue
+                    student = self.student_by_admission.get(adm)
+                    if not student:
+                        raise CommandError(f"--overrides: admission number {adm} not found.")
+                    mode = (row.get("mode") or "").strip().upper().replace("MODE-", "").replace("MODE ", "")
+                    terms = {"A": 1, "B": 2, "C": 3, "1": 1, "2": 2, "3": 3}.get(mode) if mode else None
+                    if mode and terms is None:
+                        raise CommandError(f"--overrides: {adm} mode '{row.get('mode')}' must be A, B or C.")
+                    ctype = (row.get("concession_type") or "").strip().upper() or None
+                    if ctype not in (None, "FLAT", "PERCENTAGE", "NONE"):
+                        raise CommandError(f"--overrides: {adm} concession_type must be FLAT, PERCENTAGE or NONE.")
+                    cvalue = None
+                    if ctype in ("FLAT", "PERCENTAGE"):
+                        try:
+                            cvalue = Decimal(str(row.get("concession_value")).strip())
+                        except Exception:
+                            raise CommandError(f"--overrides: {adm} concession_value must be a number.")
+                        if cvalue <= 0 or (ctype == "PERCENTAGE" and cvalue > 100):
+                            raise CommandError(f"--overrides: {adm} concession_value out of range.")
+                    self.overrides[student.id] = {
+                        "terms": terms, "ctype": ctype, "cvalue": cvalue,
+                        "reason": (row.get("reason") or "").strip() or "Override from accounts",
+                    }
+            self.stdout.write(f"Overrides loaded: {len(self.overrides)}")
 
     # ------------------------------------------------------------------
     # 3. matching
@@ -759,7 +794,10 @@ class Command(BaseCommand):
 
         modes = [r.terms for r in receipts if r.terms]
         terms = modes[0] if modes else None
-        if len(set(modes)) > 1:
+        override = self.overrides.get(student.id, {})
+        if override.get("terms"):
+            terms = override["terms"]
+        elif len(set(modes)) > 1:
             self.issue(student, "different MODE on receipts, used the first",
                        ", ".join(f"{r.receipt_no}:{r.terms}" for r in receipts if r.terms))
 
@@ -840,6 +878,11 @@ class Command(BaseCommand):
         return False
 
     def concession_for(self, student, receipts):
+        override = self.overrides.get(student.id, {})
+        if override.get("ctype") == "NONE":
+            return None, None, None
+        if override.get("ctype"):
+            return override["ctype"], override["cvalue"], override["reason"][:255]
         c = self.concession_by_student.get(student.id)
         if c:
             return c.concession_type, c.concession_value, c.reason
@@ -956,9 +999,14 @@ class Command(BaseCommand):
                 self.imported_money[category][mode] += part
                 self.created["payments"] += 1
 
-            if remaining > 0:
+            if remaining > 0 and category == TUITION:
+                # the sheet is final: keep the money, visibly, on its own row
+                self.excess_paid(student, receipt, mode, remaining, collection_number, payment_date, remarks)
+                self.issue(student, "paid more than the calculated fee - kept as EXCESS FEE PAID",
+                           f"receipt {receipt.receipt_no}: {remaining} {mode}")
+            elif remaining > 0:
                 self.skip_receipt(receipt, "amount more than the fee due", f"{mode} {remaining} not imported")
-                self.issue(student, "paid more than the generated fee",
+                self.issue(student, "paid more than the fee",
                            f"receipt {receipt.receipt_no}: {remaining} {mode} left over")
 
         for s in state.values():
@@ -974,6 +1022,34 @@ class Command(BaseCommand):
             else:
                 f.status = StudentFee.Status.PARTIAL
             f.save(update_fields=["paid_amount", "status", "updated_at"])
+
+    def excess_paid(self, student, receipt, mode, amount, collection_number, payment_date, remarks):
+        fee_type = self.fee_type(EXCESS_FEE_TYPE)
+        template = self.other_template(student.grade)
+        fee = StudentFee.objects.select_for_update(of=("self",)).filter(
+            student=student, fee_template=template, fee_type=fee_type,
+            installment__isnull=True, is_deleted=False,
+        ).first()
+        if fee is None:
+            fee = StudentFee.objects.create(
+                school=self.school, student=student, fee_template=template, fee_type=fee_type,
+                total_amount=ZERO, concession_amount=ZERO, late_fee=ZERO, paid_amount=ZERO,
+                due_date=receipt.date, status=StudentFee.Status.PENDING,
+                remarks="Tuition paid above the calculated fee (fee register). Accounts to review.",
+            )
+            self.created["excess-paid rows"] += 1
+        StudentFeePayment.objects.create(
+            school=self.school, student_fee=fee, collection_number=collection_number,
+            receipt_number=receipt.receipt_no or None, amount=amount, payment_mode=mode,
+            payment_date=payment_date, remarks=remarks + " | excess over calculated fee",
+            collected_by=self.user,
+        )
+        fee.total_amount = (fee.total_amount or ZERO) + amount
+        fee.paid_amount = (fee.paid_amount or ZERO) + amount
+        fee.status = StudentFee.Status.PAID
+        fee.save(update_fields=["total_amount", "paid_amount", "status", "updated_at"])
+        self.imported_money[TUITION][mode] += amount
+        self.created["payments"] += 1
 
     # ------------------------------------------------------------------
     # 6. reports
