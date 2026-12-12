@@ -53,6 +53,7 @@ from apps.fee.models import (
 )
 from apps.school.models import School
 from apps.school.models.school import AcademicYear, Grade, Student
+from shared.helpers.fee_import_sheets import class_key as _class_key
 from shared.helpers.fee_import_sheets import (
     BUS_FEE_TYPE,
     COLLECTION_PLANS,
@@ -67,7 +68,9 @@ from shared.helpers.fee_import_sheets import (
     percentage_from_text,
     read_bus_list,
     read_concessions,
+    read_receipt_map,
     read_receipts,
+    receipt_key,
 )
 from shared.helpers.fee_payment import new_collection_number
 from shared.utils.fee import generate_student_fees, get_template_plan, refresh_student_fee_summary
@@ -98,6 +101,8 @@ class Command(BaseCommand):
         parser.add_argument("--concessions", help="Concession lists .xlsx (Shamary / BM / staff)")
         parser.add_argument("--bus", help="BUS FEE LIST .xlsx (sets the bus fee total)")
         parser.add_argument("--user", help="User id saved as 'collected by' / 'assigned by'")
+        parser.add_argument("--receipt-map",
+                            help="School's list: Receipt No. | Admission Number | Full Name | Class (.xlsx)")
         parser.add_argument("--student-map", help="CSV: sheet_name,class,admission_number (manual matches)")
         parser.add_argument("--grade-map", help="Override class -> ERP grade name, e.g. 'PP1=Nursery,PP2=LKG'")
         parser.add_argument("--setup-structure", action="store_true",
@@ -164,6 +169,7 @@ class Command(BaseCommand):
         self.receipts = read_receipts(self.opts["receipts"], self.opts["receipts_sheet"])
         self.concessions = read_concessions(self.opts["concessions"]) if self.opts.get("concessions") else []
         self.bus_rows = read_bus_list(self.opts["bus"]) if self.opts.get("bus") else []
+        self.receipt_map = read_receipt_map(self.opts["receipt_map"]) if self.opts.get("receipt_map") else {}
 
         self.sheet_money = defaultdict(lambda: defaultdict(lambda: ZERO))
         for r in self.receipts:
@@ -175,7 +181,7 @@ class Command(BaseCommand):
 
         self.stdout.write(
             f"Read {len(self.receipts)} receipts, {len(self.concessions)} concession rows, "
-            f"{len(self.bus_rows)} bus rows."
+            f"{len(self.bus_rows)} bus rows, {len(self.receipt_map)} receipts in the receipt list."
         )
 
     # ------------------------------------------------------------------
@@ -249,7 +255,8 @@ class Command(BaseCommand):
 
         if admission_no:
             student = self.student_by_admission.get(admission_no.strip().upper())
-            if student:
+            # the register's ADMN NO column has typos: trust it only if the name agrees
+            if student and name_match_score(name, student.name) > 0:
                 return student, "admission number", ""
 
         if not name_tokens(name):
@@ -281,10 +288,15 @@ class Command(BaseCommand):
                     f"{s.name} ({s.admission_number})" for s in top[:5]
                 )
 
-        # anywhere in the school, exact name only
-        exact = [s for s in self.students if name_match_score(name, s.name) == 3]
+        # one class up / down (register class typos), exact name only
+        near_keys = {_next_class(class_key_value), _previous_class(class_key_value)} if class_key_value else set()
+        near_grades = {self.grade_by_key[k].id for k in near_keys if k in self.grade_by_key}
+        exact = [
+            s for s in self.students
+            if (s.grade_id in near_grades or not class_key_value) and name_match_score(name, s.name) == 3
+        ]
         if len(exact) == 1:
-            return exact[0], "same name, other grade", f"ERP grade {exact[0].grade.name}"
+            return exact[0], "same name, next/previous class", f"ERP grade {exact[0].grade.name}"
         if len(exact) > 1:
             return None, "", "ambiguous (other grades): " + "; ".join(
                 f"{s.name} {s.grade.name} ({s.admission_number})" for s in exact[:5]
@@ -296,7 +308,10 @@ class Command(BaseCommand):
     def match_everything(self):
         cache = {}
         self.receipts_by_student = defaultdict(list)
+        self.map_problems = []
+        learned = {}        # (register name, class) -> student, learned from the receipt list
 
+        wanted = []
         for r in self.receipts:
             if self.categories and (r.category or "").upper() not in self.categories:
                 continue
@@ -306,15 +321,15 @@ class Command(BaseCommand):
             if r.amount <= 0 and not (r.late_fee and r.late_fee > 0):
                 self.skip_receipt(r, "no amount")
                 continue
+            wanted.append(r)
 
-            key = (normal_name(r.name), r.class_key, r.admission_no)
-            if key not in cache:
-                cache[key] = self.find_student(r.name, r.class_label, r.class_key, r.admission_no)
-            student, how, note = cache[key]
-            if student is None:
-                self.skip_receipt(r, note)
-                continue
+        trusted = set()     # (register name, class, student) confirmed by the receipt list
+
+        def assign(r, student, how, note=""):
             self.receipts_by_student[student.id].append(r)
+            if how.startswith(("receipt list", "same register name as", "manual map")):
+                trusted.add((normal_name(r.name), r.class_key, student.id))
+            key = (normal_name(r.name), r.class_key, student.id)
             if key not in self._seen_match:
                 self._seen_match.add(key)
                 self.matched_rows.append([
@@ -322,20 +337,82 @@ class Command(BaseCommand):
                     student.grade.name, how, note,
                 ])
 
-        # two different register names on one ERP student = probably a wrong match
-        names_per_student = defaultdict(set)
+        # pass 1: receipts in the school's receipt list (receipt no -> admission no)
+        rest = []
+        for r in wanted:
+            owner = self.receipt_map.get(receipt_key(r.receipt_no))
+            if owner is None:
+                rest.append(r)
+                continue
+            student = self.student_by_admission.get(owner.admission_no.upper())
+            if student and (
+                name_match_score(owner.full_name, student.name) > 0
+                or name_match_score(r.name, student.name) > 0
+            ):
+                assign(r, student, "receipt list")
+                learned.setdefault((normal_name(r.name), r.class_key), student)
+                continue
+            # list and ERP disagree: report, then try the list's full name, then the register name
+            erp = f"ERP {owner.admission_no} = {student.name} ({student.grade.name})" if student \
+                else f"admission {owner.admission_no} not in ERP"
+            self.map_problems.append([
+                r.receipt_no, r.name, r.class_label, owner.admission_no, owner.full_name,
+                owner.class_label, erp,
+            ])
+            student, how, note = self.find_student(
+                owner.full_name or r.name, owner.class_label or r.class_label,
+                _class_key(owner.class_label) or r.class_key,
+            )
+            if student is None:
+                student, how, note = self.find_student(r.name, r.class_label, r.class_key, r.admission_no)
+            if student:
+                assign(r, student, how + " (receipt list didn't match ERP)", note)
+            else:
+                self.skip_receipt(r, f"receipt list: {erp}; name: {note}")
+
+        # same register name, class one up/down (NAR / NAF receipts often carry next year's class)
+        learned_by_name = defaultdict(set)
+        for (name_key, ck), student in learned.items():
+            learned_by_name[name_key].add((ck, student))
+
+        def learned_near(r):
+            near = {_next_class(r.class_key), _previous_class(r.class_key)} if r.class_key else set()
+            hits = {st for ck, st in learned_by_name.get(normal_name(r.name), ()) if ck in near}
+            return next(iter(hits)) if len(hits) == 1 else None
+
+        # pass 2: everything else - first what the receipt list taught us, then names
+        for r in rest:
+            student = learned.get((normal_name(r.name), r.class_key))
+            if student:
+                assign(r, student, "same register name as a receipt-list receipt")
+                continue
+            student = learned_near(r)
+            if student:
+                assign(r, student, "same register name as a receipt-list receipt (class one off)")
+                continue
+            key = (normal_name(r.name), r.class_key, r.admission_no)
+            if key not in cache:
+                cache[key] = self.find_student(r.name, r.class_label, r.class_key, r.admission_no)
+            student, how, note = cache[key]
+            if student is None:
+                self.skip_receipt(r, note)
+                continue
+            assign(r, student, how, note)
+
+        # register names that don't look like the ERP name and weren't confirmed by the list
+        doubtful = defaultdict(set)
         for student_id, rs in self.receipts_by_student.items():
+            student = self.student_by_id[student_id]
             for r in rs:
-                names_per_student[student_id].add((normal_name(r.name), r.class_key))
-        self.shared_matches = {
-            sid: names for sid, names in names_per_student.items() if len(names) > 1
-        }
-        for sid, names in self.shared_matches.items():
+                key = (normal_name(r.name), r.class_key, student_id)
+                if key not in trusted and name_match_score(r.name, student.name) < 2:
+                    doubtful[student_id].add((r.name, r.class_label))
+        for sid, names in doubtful.items():
             s = self.student_by_id[sid]
             self.tuition_issues.append([
                 s.name, s.admission_number, s.grade.name,
-                "several register names matched this student - check",
-                "; ".join(f"{n} ({c})" for n, c in sorted(names, key=str)),
+                "check match (name only partly matches)",
+                "; ".join(f"{n} ({c})" for n, c in sorted(names)),
             ])
 
         # concessions: prefer this year's lists, then workbook order
@@ -816,6 +893,10 @@ class Command(BaseCommand):
                "status"],
               self.concession_rows)
         write("errors.csv", ["student", "admission no", "error", "message"], self.errors)
+        write("receipt_list_problems.csv",
+              ["receipt", "register name", "register class", "list admission no", "list full name",
+               "list class", "ERP says"],
+              getattr(self, "map_problems", []))
 
         lines = [
             ("COMMIT" if self.commit else "DRY RUN (nothing saved)") + f"  -  {timezone.now():%Y-%m-%d %H:%M}",
@@ -847,6 +928,12 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(f"\nReports written to {os.path.abspath(folder)}"))
 
 
+CLASS_ORDER = ["PP1", "PP2", "PP3"] + [str(i) for i in range(1, 13)]
+
+
 def _next_class(key):
-    order = ["PP1", "PP2", "PP3"] + [str(i) for i in range(1, 13)]
-    return order[order.index(key) + 1] if key in order and key != "12" else None
+    return CLASS_ORDER[CLASS_ORDER.index(key) + 1] if key in CLASS_ORDER and key != "12" else None
+
+
+def _previous_class(key):
+    return CLASS_ORDER[CLASS_ORDER.index(key) - 1] if key in CLASS_ORDER and key != "PP1" else None

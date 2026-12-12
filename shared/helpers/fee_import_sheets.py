@@ -244,55 +244,103 @@ def normal_name(name):
     return " ".join(name_tokens(name))
 
 
+def _soft(token, drop_vowels=True):
+    """Sound-alike form: SHRESTA / SRESHTA -> SRESTA, SIYONA / SEYONA -> SIONA."""
+    t = token
+    for a, b in (("TH", "T"), ("SH", "S"), ("PH", "F"), ("KH", "K"), ("EE", "I"),
+                 ("OO", "U"), ("Y", "I"), ("W", "V"), ("Z", "S"), ("Q", "K")):
+        t = t.replace(a, b)
+    t = re.sub(r"(.)\1+", r"\1", t)              # double letters
+    if drop_vowels:
+        t = re.sub(r"(?<=.)[AEIOU]", "", t)         # vowels after the first letter
+    return t
+
+
 def _token_equal(a, b):
+    """Same word, allowing spelling / sound differences in longer words."""
     if a == b:
         return True
-    if len(a) >= 5 and len(b) >= 5:                     # small spelling differences
-        return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+    if min(len(a), len(b)) == 3 and _soft(a, drop_vowels=False) == _soft(b, drop_vowels=False):
+        return True                                  # SREE = SRI, but SAI != SIA
+    if len(a) >= 4 and len(b) >= 4:
+        if _soft(a) == _soft(b):
+            return True
+        if len(a) >= 5 and len(b) >= 5:
+            return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
     return False
+
+
+def _is_short_form(token):
+    """'J', 'CH', 'SS', 'RR': an initial or a few consonants written as an initial."""
+    return len(token) == 1 or (len(token) <= 3 and not re.search(r"[AEIOUY]", token))
+
+
+def _short_form_of(short, word):
+    """'J' for JANNU, 'CH' for CHENNURI, 'SS' for S S / SS."""
+    if not _is_short_form(short):
+        return False
+    if len(short) == 1 or len(word) == 1:
+        return short[0] == word[0]
+    return word.startswith(short) or (_is_short_form(word) and word == short)
+
+
+def _covers(src, dst):
+    """
+    Every token of src matches a different token of dst.
+    -> (ok, number of full-word matches)
+    An initial matches a word with that first letter. A full word may match
+    an initial in dst only if the names also share at least one full word
+    (checked by the caller via the count).
+    """
+    free = list(dst)
+    full_matches = 0
+    # full words first (so they take the full words), initials last
+    for token in sorted(src, key=len, reverse=True):
+        hit = None
+        if not _is_short_form(token):
+            for i, other in enumerate(free):
+                if not _is_short_form(other) and _token_equal(token, other):
+                    hit = i
+                    full_matches += 1
+                    break
+        if hit is None:
+            for i, other in enumerate(free):
+                if _short_form_of(token, other) or _short_form_of(other, token):
+                    hit = i
+                    break
+        if hit is None:
+            return False, 0
+        free.pop(hit)
+    return True, full_matches
 
 
 def name_match_score(sheet_name, erp_name):
     """
-    3 = same words (any order), 2 = same words with initials allowed
-    ('J SAHAN' vs 'JANNU SAHAN'), 1 = all full words of the shorter name
-    are in the longer one, 0 = no match.
+    3 = same words (any order)
+    2 = same number of words, initials allowed ('J SAHAN' = 'JANNU SAHAN')
+    1 = one name is a shorter form of the other ('FARHAN ALI' = 'MOHAMMED FARHAN ALI')
+    0 = no match
+    Always needs at least one full word in common, so 'S ASHWITH' never
+    matches 'SAFOORA' and 'H SANVITHA' never matches 'S HANSINI'.
     """
     a, b = name_tokens(sheet_name), name_tokens(erp_name)
     if not a or not b:
         return 0
     if sorted(a) == sorted(b):
         return 3
+    if "".join(a) == "".join(b):                     # 'NUHARIFAH' = 'NUHA RIFAH'
+        return 3
 
-    def covers(src, dst):
-        """every token of src matches a different token of dst (initials allowed)."""
-        free = list(dst)
-        # full words first, then initials
-        for token in sorted(src, key=len, reverse=True):
-            hit = None
-            for i, other in enumerate(free):
-                if len(token) == 1 or len(other) == 1:
-                    if token[0] == other[0]:
-                        hit = i
-                        break
-                elif _token_equal(token, other):
-                    hit = i
-                    break
-            if hit is None:
-                return False
-            free.pop(hit)
-        return True
-
-    long_a = [t for t in a if len(t) > 1]
-    long_b = [t for t in b if len(t) > 1]
-    if not long_a or not long_b:
-        return 0
-
-    if len(a) == len(b) and covers(a, b):
-        return 2
+    if len(a) == len(b):
+        ok, full = _covers(a, b)
+        if ok and full >= 1:
+            return 2
 
     shorter, longer = (a, b) if len(a) < len(b) else (b, a)
-    if covers(shorter, longer):
+    ok, full = _covers(shorter, longer)
+    long_in_shorter = sum(1 for t in shorter if not _is_short_form(t))
+    # partial: every full word of the shorter name must be a full word in the longer one
+    if ok and full >= 1 and full == long_in_shorter:
         return 1
     return 0
 
@@ -576,6 +624,58 @@ def read_concessions(path):
                 concession_value=concession_value,
                 problem=problem,
             ))
+    return out
+
+
+def receipt_key(value):
+    """'0004' / '004' / 4 -> '4' (so register and other lists compare)."""
+    digits = re.sub(r"\D", "", str(value or ""))
+    return str(int(digits)) if digits else None
+
+
+@dataclass
+class ReceiptOwner:
+    receipt_key: str
+    admission_no: str
+    full_name: str
+    class_label: str
+    row: int
+
+
+def read_receipt_map(path):
+    """
+    School's list: Receipt No. | Admission Number | Full Name | Class ...
+    -> {receipt_key: ReceiptOwner}. Rows without receipt or admission number are skipped.
+    """
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    out = {}
+    for ws in wb.worksheets:
+        col = None
+        for row_no, r in enumerate(ws.iter_rows(values_only=True), start=1):
+            if not r:
+                continue
+            if col is None:
+                header = [str(c or "").upper() for c in r]
+                if any("RECEIPT" in c for c in header) and any("ADMISSION" in c for c in header):
+                    col = {
+                        "receipt": _header_index(r, "RECEIPT"),
+                        "adm": _header_index(r, "ADMISSION"),
+                        "name": _header_index(r, "FULL NAME", "NAME"),
+                        "class": _header_index(r, "CLASS"),
+                    }
+                continue
+            key = receipt_key(r[col["receipt"]])
+            adm = r[col["adm"]]
+            if not key or adm in (None, ""):
+                continue
+            adm = str(int(adm) if isinstance(adm, float) else adm).strip()
+            out[key] = ReceiptOwner(
+                receipt_key=key,
+                admission_no=adm,
+                full_name=str(r[col["name"]] or "").strip() if col["name"] is not None else "",
+                class_label=str(r[col["class"]] or "").strip() if col["class"] is not None else "",
+                row=row_no,
+            )
     return out
 
 
