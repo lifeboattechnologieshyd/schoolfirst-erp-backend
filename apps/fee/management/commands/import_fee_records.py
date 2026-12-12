@@ -109,6 +109,9 @@ class Command(BaseCommand):
         parser.add_argument("--overrides",
                             help="CSV: admission_number,mode,concession_type,concession_value,reason "
                                  "(mode A/B/C; concession_type FLAT/PERCENTAGE/NONE; empty = use the sheets)")
+        parser.add_argument("--skip-students",
+                            help="Admission numbers to leave without fees, comma separated (e.g. test accounts). "
+                                 "Their unpaid fee rows are removed with --replace-unpaid-fees.")
         parser.add_argument("--grade-map", help="Override class -> ERP grade name, e.g. 'PP1=Nursery,PP2=LKG'")
         parser.add_argument("--setup-structure", action="store_true",
                             help="Create tuition fee type, templates, MODE-A/B/C plans and plan charges if missing")
@@ -252,6 +255,18 @@ class Command(BaseCommand):
                         raise CommandError(f"--student-map: admission number {adm} not found.")
                     key = (normal_name(row.get("sheet_name")), (row.get("class") or "").strip().upper())
                     self.manual[key] = student
+
+        self.skip_ids = set()
+        for adm in (self.opts.get("skip_students") or "").split(","):
+            adm = adm.strip().upper()
+            if not adm:
+                continue
+            student = self.student_by_admission.get(adm)
+            if not student:
+                raise CommandError(f"--skip-students: admission number {adm} not found.")
+            self.skip_ids.add(student.id)
+        if self.skip_ids:
+            self.stdout.write(f"Skipping {len(self.skip_ids)} students (no fees).")
 
         self.overrides = {}
         if self.opts.get("overrides"):
@@ -670,6 +685,11 @@ class Command(BaseCommand):
         if self.opts.get("limit"):
             student_ids = student_ids[: self.opts["limit"]]
 
+        for sid in [i for i in student_ids if i in self.skip_ids]:
+            for r in self.receipts_by_student[sid]:
+                self.skip_receipt(r, "student in --skip-students")
+        student_ids = [i for i in student_ids if i not in self.skip_ids]
+
         for n, student_id in enumerate(student_ids, start=1):
             student = self.student_by_id[student_id]
             receipts = sorted(
@@ -706,7 +726,15 @@ class Command(BaseCommand):
         }
         for student in self.students:
             template = self.tuition_template.get(student.grade_id)
-            if template is None or student.id in with_tuition:
+            if template is None:
+                continue
+            if student.id in self.skip_ids:
+                with transaction.atomic():
+                    if not self.replace_unpaid(student, template):
+                        refresh_student_fee_summary(student, self.year)
+                        self.issue(student, "skipped (--skip-students) - unpaid fee rows removed, no fees", "")
+                continue
+            if student.id in with_tuition:
                 continue
             snapshot = self.snapshot()
             try:
