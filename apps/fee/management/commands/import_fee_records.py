@@ -29,6 +29,7 @@ Reports go to --report-dir (default ./fee_import_report):
 """
 
 import csv
+import re
 import datetime
 import os
 from collections import Counter, defaultdict
@@ -107,6 +108,9 @@ class Command(BaseCommand):
         parser.add_argument("--grade-map", help="Override class -> ERP grade name, e.g. 'PP1=Nursery,PP2=LKG'")
         parser.add_argument("--setup-structure", action="store_true",
                             help="Create tuition fee type, templates, MODE-A/B/C plans and plan charges if missing")
+        parser.add_argument("--replace-unpaid-fees", action="store_true",
+                            help="Fee rows already in SchoolFirst for the tuition template with NO payment are "
+                                 "deleted and generated again from the sheet (plan + concession)")
         parser.add_argument("--categories",
                             help="Only these, comma separated, e.g. 'TUITION,BOOKS,BUS FEE'")
         parser.add_argument("--limit", type=int, help="Only the first N matched students (for testing)")
@@ -139,6 +143,7 @@ class Command(BaseCommand):
         self.tuition_issues = []
         self.concession_rows = []
         self.errors = []
+        self.template_changes = []
         self.created = Counter()
         self._seen_match = set()
         self.imported_money = defaultdict(lambda: defaultdict(lambda: ZERO))   # category -> mode -> amount
@@ -476,7 +481,7 @@ class Command(BaseCommand):
     def prepare_structure(self):
         setup = self.opts["setup_structure"]
 
-        self.tuition_type = self.fee_type(TUITION_FEE_TYPE, create=setup)
+        self.tuition_type = None
 
         # plans by number of terms
         self.plans = {}
@@ -507,7 +512,8 @@ class Command(BaseCommand):
             template = self.find_tuition_template(grade)
             structure = FEE_STRUCTURE.get(key)
 
-            if template is None and setup and structure and self.tuition_type:
+            if template is None and setup and structure:
+                self.tuition_type = self.tuition_type or self.fee_type(TUITION_FEE_TYPE)
                 template = FeeTemplate.objects.create(
                     school=self.school, academic_year=self.year, grade=grade,
                     name=f"TUITION FEE {self.year.name}"[:100], is_active=True,
@@ -519,6 +525,8 @@ class Command(BaseCommand):
                 self.created["tuition templates"] += 1
             if template is None:
                 continue
+            if setup and structure:
+                self.fix_template(template, grade, structure)
             self.tuition_template[grade.id] = template
 
             for terms, plan in self.plans.items():
@@ -533,6 +541,39 @@ class Command(BaseCommand):
                         fee_template=template, collection_plan=plan, plan_charge=charge,
                     )
                     self.created["plan mappings"] += 1
+
+    def fix_template(self, template, grade, structure):
+        """
+        The sheet is final: tuition template = one tuition item at the MODE-A price.
+        Books are charged only when bought (one-off rows), so a BOOKS item is removed.
+        """
+        items = list(FeeTemplateItem.objects.select_related("fee_type").filter(fee_template=template))
+        tuition = [i for i in items if re.search(r"TU\w*TION", i.fee_type.name.upper())]
+        books = [i for i in items if "BOOK" in i.fee_type.name.upper()]
+        others = [i for i in items if i not in tuition and i not in books]
+
+        if len(tuition) != 1:
+            self.stdout.write(self.style.WARNING(
+                f"{template.name}: expected one tuition item, found {[i.fee_type.name for i in items]} - not changed."
+            ))
+            return
+        item = tuition[0]
+        self.tuition_type = self.tuition_type or item.fee_type
+        mode_a = Decimal(structure[0])
+        if item.amount != mode_a:
+            self.template_changes.append([grade.name, template.name, item.fee_type.name,
+                                          f"amount {item.amount} -> {mode_a} (MODE-A price)"])
+            item.amount = mode_a
+            item.save(update_fields=["amount", "updated_at"])
+            self.created["template items changed"] += 1
+        for b in books:
+            self.template_changes.append([grade.name, template.name, b.fee_type.name,
+                                          f"removed ({b.amount}) - books charged only when bought"])
+            b.delete()
+            self.created["template items removed"] += 1
+        for o in others:
+            self.template_changes.append([grade.name, template.name, o.fee_type.name,
+                                          f"kept ({o.amount}) - not tuition/books, please check"])
 
     def find_tuition_template(self, grade):
         templates = list(
@@ -552,8 +593,16 @@ class Command(BaseCommand):
             ))
         return None
 
+    FEE_TYPE_ALIASES = {"BOOKS": ["BOOKS FEE", "BOOK FEE"], "TUITION FEE": ["TUTION FEE"]}
+
     def fee_type(self, name, create=True, is_transport=False):
-        fee_type = FeeType.objects.filter(school=self.school, academic_year=self.year, name=name).first()
+        fee_type = None
+        for candidate in [name] + self.FEE_TYPE_ALIASES.get(name, []):
+            fee_type = FeeType.objects.filter(
+                school=self.school, academic_year=self.year, name__iexact=candidate,
+            ).first()
+            if fee_type:
+                break
         if fee_type is None and create:
             fee_type = FeeType.objects.create(
                 school=self.school, academic_year=self.year, name=name,
@@ -607,6 +656,48 @@ class Command(BaseCommand):
                     self.skip_receipt(r, f"error: {exc}")
             if n % 50 == 0:
                 self.stdout.write(f"  {n}/{len(student_ids)} students")
+
+        if self.opts.get("replace_unpaid_fees") and not self.opts.get("limit"):
+            self.rebuild_students_without_tuition_receipts()
+
+    def rebuild_students_without_tuition_receipts(self):
+        """
+        Students with no tuition receipt in the register: their old unpaid rows
+        (e.g. tuition + books from 9 Dec) are generated again from the fixed
+        template - no plan (MODE not known), concession from the lists if any.
+        """
+        with_tuition = {
+            sid for sid, rs in self.receipts_by_student.items() if any(r.category == TUITION for r in rs)
+        }
+        for student in self.students:
+            template = self.tuition_template.get(student.grade_id)
+            if template is None or student.id in with_tuition:
+                continue
+            snapshot = self.snapshot()
+            try:
+                with transaction.atomic():
+                    if self.replace_unpaid(student, template):
+                        continue                         # has payments: keep
+                    had_rows = self.created["old unpaid fee rows replaced"] != snapshot[0]["old unpaid fee rows replaced"]
+                    if not had_rows:
+                        continue                         # never had fees: leave as is
+                    c = self.concession_by_student.get(student.id)
+                    assignment = StudentFeeAssignment.objects.filter(student=student, fee_template=template).first()
+                    if assignment is None:
+                        assignment = StudentFeeAssignment.objects.create(
+                            student=student, fee_template=template, assigned_by=self.user,
+                            custom_concession_type=c.concession_type if c else None,
+                            custom_concession_value=c.concession_value if c else None,
+                            concession_reason=c.reason if c else None,
+                        )
+                        self.created["assignments"] += 1
+                    generate_student_fees(student=student, fee_template=template, assignment=assignment)
+                    refresh_student_fee_summary(student, self.year)
+                    self.issue(student, "no tuition receipt in register - fees rebuilt without a plan",
+                               "set MODE later with the assignment update API")
+            except Exception as exc:
+                self.restore(snapshot)
+                self.errors.append([student.name, student.admission_number, type(exc).__name__, str(exc)])
 
     def snapshot(self):
         """Counters/reports before a student, so a rolled-back student leaves no trace."""
@@ -673,9 +764,7 @@ class Command(BaseCommand):
                        ", ".join(f"{r.receipt_no}:{r.terms}" for r in receipts if r.terms))
 
         assignment = StudentFeeAssignment.objects.filter(student=student, fee_template=template).first()
-        has_fees = StudentFee.objects.filter(
-            student=student, fee_template=template, is_deleted=False,
-        ).exists()
+        has_fees = self.replace_unpaid(student, template)
 
         if terms is None and assignment and assignment.collection_plan_id:
             terms = next((t for t, p in self.plans.items() if p.id == assignment.collection_plan_id), None)
@@ -720,8 +809,8 @@ class Command(BaseCommand):
             if plan and assignment.collection_plan_id != plan.id:
                 self.issue(student, "existing assignment has another plan, kept it",
                            f"sheet MODE {terms}")
-        else:
-            self.issue(student, "tuition fees already in ERP, only receipts added", "")
+        if has_fees:
+            self.issue(student, "tuition fees already in ERP with payments, only receipts added", "")
 
         if not has_fees:
             created = generate_student_fees(student=student, fee_template=template, assignment=assignment)
@@ -730,6 +819,25 @@ class Command(BaseCommand):
 
         for r in receipts:
             self.allocate_tuition(student, template, r)
+
+    def replace_unpaid(self, student, template):
+        """
+        -> True if tuition fee rows remain (have payments), False if none (or replaced).
+        With --replace-unpaid-fees, rows with no payment at all are deleted so they
+        can be generated again from the sheet.
+        """
+        existing = StudentFee.objects.filter(student=student, fee_template=template, is_deleted=False)
+        if not existing.exists():
+            return False
+        paid = existing.filter(paid_amount__gt=0).exists() or StudentFeePayment.all_objects.filter(
+            student_fee__in=StudentFee.all_objects.filter(student=student, fee_template=template),
+        ).exists()
+        if paid or not self.opts.get("replace_unpaid_fees"):
+            return True
+        n = existing.count()
+        StudentFee.all_objects.filter(student=student, fee_template=template).delete()
+        self.created["old unpaid fee rows replaced"] += n
+        return False
 
     def concession_for(self, student, receipts):
         c = self.concession_by_student.get(student.id)
@@ -893,6 +1001,7 @@ class Command(BaseCommand):
                "status"],
               self.concession_rows)
         write("errors.csv", ["student", "admission no", "error", "message"], self.errors)
+        write("template_changes.csv", ["grade", "template", "fee type", "change"], self.template_changes)
         write("receipt_list_problems.csv",
               ["receipt", "register name", "register class", "list admission no", "list full name",
                "list class", "ERP says"],
