@@ -28,7 +28,8 @@ from apps.backoffice.views.curriculum import CurriculumListAPIView, CurriculumCr
     DownloadCurriculumLessonTemplateAPIView, BulkUploadCurriculumLessonAPIView
 from apps.backoffice.views.dashboard import SchoolDashboardAPIView, HomeworkDashboardAPIView, PrincipalDashboardAPIView, \
     ExamResultsAnalyticsAPIView, StaffDashboardAPIView, TransportDashboardAPIView, StudentDashboardAPIView, \
-    SchoolManagementDashboardAPIView, AcademicCalendarDashboardAPIView, PrincipalCalendarDashboardAPIView
+    SchoolManagementDashboardAPIView, AcademicCalendarDashboardAPIView, PrincipalCalendarDashboardAPIView, \
+    TeacherDashboardAPIView
 from apps.backoffice.views.edutainment import  \
     FeedCategoryDetailAPIView, DIYMaterialsAPIView, DIYStepsAPIView, \
     DIYContentUpdateAPIView, FeedCategoryCreateAPIView, FeedCategoryListAPIView, FeedCreateAPIView, FeedListAPIView, \
@@ -86,7 +87,7 @@ from apps.backoffice.views.school import AcademicYearListAPIView, CreateAcademic
     CreateSchoolDocumentAPIView, SchoolDocumentListAPIView, UpdateSchoolDocumentAPIView, \
     CreateSchoolDocumentTypeAPIView, SchoolDocumentTypeListAPIView, UpdateSchoolDocumentTypeAPIView, \
     UpdateStudentAPIView, GradeSubjectAssignAPIView, BulkUploadStaffAPIView, DownloadStaffTemplateAPIView, \
-    TeacherDashboardAPIView, BannerCreateAPIView, BannerListAPIView, BannerUpdateAPIView, BannerDeleteAPIView
+     BannerCreateAPIView, BannerListAPIView, BannerUpdateAPIView, BannerDeleteAPIView
 from apps.backoffice.views.superadmin import CreateSuperAdminAPIView, SuperAdminRequestOTPAPIView, \
     SuperAdminVerifyOTPAPIView, SchoolLeadUpdateAPIView, OrganizationListAPIView, CreateOrganizationAPIView, \
     UpdateOrganizationAPIView, SchoolListAPIView, CreateSchoolAPIView, UpdateSchoolAPIView, CreateBranchAPIView, \

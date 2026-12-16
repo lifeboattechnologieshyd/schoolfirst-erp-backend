@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "c9c245db-bc88-4471-8ec3-44d4e29724ce",
+    "_postman_id": "b5a824af-05cf-447f-8066-c63564edcecc",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9289,6 +9289,38 @@
       "name": "Backoffice - Dashboard",
       "item": [
         {
+          "name": "Teacher Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/teacher/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "teacher",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: TeacherDashboardAPIView (apps.backoffice.views.dashboard)\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
           "name": "School Dashboard [GET]",
           "request": {
             "method": "GET",
@@ -9632,6 +9664,38 @@
               ]
             },
             "description": "View: PrincipalCalendarDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: academic_calendar.view\nGET dashboard/principal/calendar\nHeader X-Branch-Id optional.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Teacher Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/teacher/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "teacher",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: TeacherDashboardAPIView (apps.backoffice.views.dashboard)\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -17410,70 +17474,6 @@
               }
             },
             "description": "View: GradeSubjectAssignAPIView (apps.backoffice.views.school)\nPermission: subject.assign\nBody/query fields are read from the code; example values are placeholders."
-          }
-        },
-        {
-          "name": "Teacher Dashboard [GET]",
-          "request": {
-            "method": "GET",
-            "header": [
-              {
-                "key": "X-School-Id",
-                "value": "{{schoolId}}",
-                "type": "text"
-              }
-            ],
-            "url": {
-              "raw": "{{baseUrl}}/backoffice/teacher/dashboard",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "backoffice",
-                "teacher",
-                "dashboard"
-              ],
-              "query": [
-                {
-                  "key": "date",
-                  "value": "2026-11-26",
-                  "disabled": true
-                }
-              ]
-            },
-            "description": "View: TeacherDashboardAPIView (apps.backoffice.views.school)\nPermission: teacher_dashboard.view\nBody/query fields are read from the code; example values are placeholders."
-          }
-        },
-        {
-          "name": "Teacher Dashboard [GET]",
-          "request": {
-            "method": "GET",
-            "header": [
-              {
-                "key": "X-School-Id",
-                "value": "{{schoolId}}",
-                "type": "text"
-              }
-            ],
-            "url": {
-              "raw": "{{baseUrl}}/backoffice/teacher/dashboard",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "backoffice",
-                "teacher",
-                "dashboard"
-              ],
-              "query": [
-                {
-                  "key": "date",
-                  "value": "2026-11-26",
-                  "disabled": true
-                }
-              ]
-            },
-            "description": "View: TeacherDashboardAPIView (apps.backoffice.views.school)\nPermission: teacher_dashboard.view\nBody/query fields are read from the code; example values are placeholders."
           }
         },
         {
