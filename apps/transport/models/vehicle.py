@@ -2,6 +2,7 @@ import uuid
 
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
+from django.db.models import Q
 
 from apps.fee.models import FeeType
 from apps.school.models import School
@@ -245,6 +246,9 @@ class Route(AuditModel):
     shift = models.CharField(
         max_length=20,
         choices=Shift.choices,
+        null=True,
+        blank=True,
+        help_text="Deprecated: timing now lives in TripSchedule.",
     )
 
     status = models.CharField(
@@ -540,8 +544,9 @@ class VehicleAssignment(AuditModel):
 
         constraints = [
             models.UniqueConstraint(
-                fields=["vehicle", "effective_from"],
-                name="unique_vehicle_assignment_date",
+                fields=["vehicle", "route", "effective_from"],
+                condition=Q(is_deleted=False),
+                name="unique_vehicle_route_assignment_date",
             ),
         ]
 
@@ -646,6 +651,23 @@ class StudentTransport(AuditModel):
         choices=Status.choices,
         default=Status.ACTIVE,
     )
+    pickup_schedule = models.ForeignKey(
+        "transport.TripSchedule",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="pickup_students",
+        limit_choices_to={"direction": "PICKUP"},
+    )
+
+    drop_schedule = models.ForeignKey(
+        "transport.TripSchedule",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="drop_students",
+        limit_choices_to={"direction": "DROP"},
+    )
 
     remarks = models.TextField(
         null=True,
@@ -674,6 +696,8 @@ class StudentTransport(AuditModel):
             models.Index(fields=["drop_stop"]),
             models.Index(fields=["transport_fee_rule"]),
             models.Index(fields=["status"]),
+            models.Index(fields=["pickup_schedule"]),
+            models.Index(fields=["drop_schedule"]),
         ]
 
     def __str__(self):
@@ -766,6 +790,43 @@ class Trip(AuditModel):
         blank=True,
         help_text="In kilometres",
     )
+    schedule = models.ForeignKey(
+        "transport.TripSchedule",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="trips",
+    )
+    direction = models.CharField(
+        max_length=10,
+        choices=[("PICKUP", "Pickup (home to school)"), ("DROP", "Drop (school to home)")],
+        null=True,
+        blank=True,
+    )
+
+    round_number = models.PositiveSmallIntegerField(default=1)
+
+    # NEW: who actually drove today (substitute driver possible)
+    driver = models.ForeignKey(
+        Staff,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="driven_trips",
+        limit_choices_to={"staff_type": Staff.StaffType.DRIVER},
+    )
+
+    attendant = models.ForeignKey(
+        Staff,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="attended_trips",
+        limit_choices_to={"staff_type": Staff.StaffType.BUS_ATTENDANT},
+    )
+
+    # NEW: half day = same DROP schedule, started early; flag only for reports
+    is_half_day = models.BooleanField(default=False)
 
     status = models.CharField(
         max_length=20,
@@ -782,13 +843,24 @@ class Trip(AuditModel):
         db_table = "transport_trips"
 
         constraints = [
+            # models.UniqueConstraint(
+            #     fields=[
+            #         "vehicle_assignment",
+            #         "trip_date",
+            #         "shift",
+            #     ],
+            #     name="unique_vehicle_assignment_trip",
+            # ),
             models.UniqueConstraint(
-                fields=[
-                    "vehicle_assignment",
-                    "trip_date",
-                    "shift",
-                ],
-                name="unique_vehicle_assignment_trip",
+                fields=["schedule", "trip_date"],
+                condition=Q(schedule__isnull=False, is_deleted=False),
+                name="unique_schedule_trip_per_day",
+            ),
+            # a bus/route can't have two trips running at the same time
+            models.UniqueConstraint(
+                fields=["vehicle_assignment"],
+                condition=Q(status="STARTED", is_deleted=False),
+                name="one_running_trip_per_assignment",
             ),
         ]
 
@@ -797,21 +869,18 @@ class Trip(AuditModel):
             models.Index(fields=["branch"]),
             models.Index(fields=["trip_date"]),
             models.Index(fields=["status"]),
+            models.Index(fields=["schedule"]),
+            models.Index(fields=["driver"]),
+
         ]
 
-        ordering = [
-            "-trip_date",
-            "scheduled_start_time",
-        ]
+        ordering = ["-trip_date", "scheduled_start_time"]
 
     def __str__(self):
         return (
             f"{self.vehicle_assignment.vehicle.vehicle_number} - "
-            f"{self.trip_date} ({self.shift})"
+            f"{self.trip_date} ({self.shift} R{self.round_number})"
         )
-
-
-
 
 
 class TripAttendance(AuditModel):
@@ -1521,3 +1590,132 @@ class TransportStopSurcharge(AuditModel):
                 name="unique_transport_stop_surcharge",
             )
         ]
+
+
+def default_working_days():
+    # ISO weekday numbers: 1 = Monday ... 7 = Sunday
+    return [1, 2, 3, 4, 5, 6]
+
+
+class TripSchedule(AuditModel):
+    objects = SoftDeleteManager()
+    all_objects = models.Manager()
+
+    class Shift(models.TextChoices):
+        MORNING = "MORNING", "Morning"
+        AFTERNOON = "AFTERNOON", "Afternoon"
+        EVENING = "EVENING", "Evening"
+
+    class Direction(models.TextChoices):
+        PICKUP = "PICKUP", "Pickup (home to school)"
+        DROP = "DROP", "Drop (school to home)"
+
+    class Status(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        INACTIVE = "INACTIVE", "Inactive"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    school = models.ForeignKey(
+        School,
+        on_delete=models.CASCADE,
+        related_name="trip_schedules",
+    )
+
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="trip_schedules",
+    )
+
+    academic_year = models.ForeignKey(
+        AcademicYear,
+        on_delete=models.CASCADE,
+        related_name="trip_schedules",
+    )
+
+    # vehicle + route + default driver/attendant come from here
+    vehicle_assignment = models.ForeignKey(
+        "transport.VehicleAssignment",
+        on_delete=models.PROTECT,
+        related_name="schedules",
+    )
+
+    name = models.CharField(
+        max_length=100,
+        help_text="e.g. 'Bus 12 - Morning Pickup - Round 1'",
+    )
+
+    shift = models.CharField(max_length=20, choices=Shift.choices)
+
+    direction = models.CharField(max_length=10, choices=Direction.choices)
+
+    round_number = models.PositiveSmallIntegerField(
+        default=1,
+        validators=[MinValueValidator(1), MaxValueValidator(5)],
+        help_text="1 = first round, 2 = second round in the same shift",
+    )
+
+    start_time = models.TimeField()
+
+    end_time = models.TimeField(null=True, blank=True)
+
+    working_days = models.JSONField(
+        default=default_working_days,
+        help_text="ISO weekdays this trip runs: 1=Mon ... 7=Sun",
+    )
+
+    effective_from = models.DateField()
+
+    effective_to = models.DateField(null=True, blank=True)
+
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+    )
+
+    remarks = models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = "transport_trip_schedules"
+
+        constraints = [
+            # one bus/route cannot have two "Morning Pickup Round 1" schedules
+            models.UniqueConstraint(
+                fields=[
+                    "vehicle_assignment",
+                    "shift",
+                    "direction",
+                    "round_number",
+                    "effective_from",
+                ],
+                condition=Q(is_deleted=False),
+                name="unique_trip_schedule_slot",
+            ),
+        ]
+
+        indexes = [
+            models.Index(fields=["school"]),
+            models.Index(fields=["academic_year"]),
+            models.Index(fields=["vehicle_assignment"]),
+            models.Index(fields=["status"]),
+        ]
+
+        ordering = ["start_time"]
+
+    def __str__(self):
+        return self.name
+
+    def runs_on(self, date):
+        """True if this schedule should run on the given date."""
+        if self.status != self.Status.ACTIVE:
+            return False
+        if date < self.effective_from:
+            return False
+        if self.effective_to and date > self.effective_to:
+            return False
+        return date.isoweekday() in (self.working_days or [])
+

@@ -1,4 +1,5 @@
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.utils import timezone
@@ -6,7 +7,7 @@ from django.utils.dateparse import parse_time
 from rest_framework import generics
 
 from apps.fee.models import FeeType, StudentFee
-from apps.school.models.school import Branch, Staff, Student, AcademicYear
+from apps.school.models.school import Branch, Staff, Student, AcademicYear, StaffDocument
 from apps.transport.models import Vehicle, VehicleDocument, Route, RouteStop, VehicleAssignment, StudentTransport, Stop, \
     Trip, TripAttendance, LiveLocation, TripEvent, LocationHistory, TripStopStatus, TransportFeeRule
 from shared.helpers.family_zone import parse_uuid
@@ -7352,6 +7353,21 @@ class UpdateStudentTransportAPIView(APIView):
             )
 
 
+SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+LICENSE_EXPIRING_DAYS = 30
+
+
+def _license_status(expiry_date, today):
+    if expiry_date is None:
+        return None, None
+    days_left = (expiry_date - today).days
+    if days_left < 0:
+        return "EXPIRED", days_left
+    if days_left <= LICENSE_EXPIRING_DAYS:
+        return "EXPIRING_SOON", days_left
+    return "VALID", days_left
+
+
 class MyAssignedVehicleAPIView(APIView):
     permission_classes = [
         IsAuthenticated,
@@ -7359,17 +7375,23 @@ class MyAssignedVehicleAPIView(APIView):
 
     def get(self, request):
         user_id = str(request.user.id)
+        school = request.school
 
         application_logger.info(
             "driver_assigned_vehicle_request_started",
             user_id=user_id,
+            school_id=str(school.id) if school else None,
         )
 
         try:
+            # ---------------------------------------------------------
+            # DRIVER PROFILE (only in THIS school)
+            # ---------------------------------------------------------
             staff = (
                 Staff.objects
                 .filter(
                     user=request.user,
+                    school=school,
                     staff_type=Staff.StaffType.DRIVER,
                     status=Staff.Status.ACTIVE,
                 )
@@ -7380,35 +7402,71 @@ class MyAssignedVehicleAPIView(APIView):
                 application_logger.warning(
                     "active_driver_profile_not_found",
                     user_id=user_id,
+                    school_id=str(school.id) if school else None,
                 )
-
                 return CustomResponse.errorResponse(
                     description="Active driver profile not found for this user.",
+                    status=404,
                 )
 
-            application_logger.info(
-                "active_driver_profile_found",
-                user_id=user_id,
-                staff_id=str(staff.id),
-            )
+            today = timezone.now().astimezone(SCHOOL_TIME_ZONE).date()
 
-            today = timezone.localdate()
+            # one query for photo + licence documents
+            documents = {
+                doc.document_type: doc
+                for doc in StaffDocument.objects.filter(
+                    staff=staff,
+                    document_type__in=[
+                        StaffDocument.DocumentType.PHOTO,
+                        StaffDocument.DocumentType.DRIVING_LICENSE,
+                    ],
+                )
+            }
+            photo_doc = documents.get(StaffDocument.DocumentType.PHOTO)
+            license_doc = documents.get(StaffDocument.DocumentType.DRIVING_LICENSE)
 
+            license_expiry = license_doc.expiry_date if license_doc else None
+            license_status, license_days_left = _license_status(license_expiry, today)
+
+            driver_data = {
+                "id": str(staff.id),
+                "name": staff.name,
+                "mobile": staff.mobile,
+                "photo_url": staff.profile_image
+                or (photo_doc.document_url if photo_doc else None),
+                "employee_id": staff.employee_id,
+                # "rating": float(staff.rating) if staff.rating is not None else None,
+                "designation": staff.get_staff_type_display(),
+                "department": staff.get_department_display() if staff.department else None,
+                "years_of_experience": float(staff.experience or 0),
+                "license": {
+                    "number": license_doc.document_number if license_doc else None,
+                    "valid_till": str(license_expiry) if license_expiry else None,
+                    "status": license_status,          # VALID / EXPIRING_SOON / EXPIRED / null
+                    "days_left": license_days_left,
+                    "is_verified": license_doc.is_verified if license_doc else False,
+                },
+                "blood_group": staff.blood_group,
+                "emergency_contact": {
+                    "name": staff.emergency_contact_name,
+                    "phone": staff.emergency_contact_mobile,
+                },
+            }
+
+            # ---------------------------------------------------------
+            # TODAY'S ASSIGNMENT
+            # ---------------------------------------------------------
             assignment = (
                 VehicleAssignment.objects
-                .select_related(
-                    "vehicle",
-                    "route",
-                )
+                .select_related("vehicle", "route", "attendant")
                 .filter(
+                    school=school,
                     driver=staff,
                     status=VehicleAssignment.Status.ACTIVE,
                     effective_from__lte=today,
                 )
-                .filter(
-                    Q(effective_to__isnull=True)
-                    | Q(effective_to__gte=today)
-                )
+                .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=today))
+                .order_by("-effective_from")
                 .first()
             )
 
@@ -7418,25 +7476,17 @@ class MyAssignedVehicleAPIView(APIView):
                     user_id=user_id,
                     staff_id=str(staff.id),
                 )
-
                 return CustomResponse.successResponse(
-                    data=None,
+                    data={
+                        "driver": driver_data,
+                        "vehicle_summary": None,
+                    },
                     description="No vehicle assigned to this driver.",
                 )
-
-            application_logger.info(
-                "driver_vehicle_assignment_found",
-                user_id=user_id,
-                staff_id=str(staff.id),
-                vehicle_assignment_id=str(assignment.id),
-                vehicle_id=str(assignment.vehicle.id),
-                route_id=str(assignment.route.id),
-            )
 
             vehicle = assignment.vehicle
             route = assignment.route
 
-            # Get active vehicle photo
             photo_document = (
                 vehicle.documents
                 .filter(
@@ -7446,20 +7496,57 @@ class MyAssignedVehicleAPIView(APIView):
                 )
                 .first()
             )
+            vehicle_photo = photo_document.document_file if photo_document else None
 
-            vehicle_photo = None
+            stop_count = RouteStop.objects.filter(route=route).count()
+            student_count = assignment.student_assignments.filter(
+                status="ACTIVE",
+            ).count()
 
-            if photo_document and photo_document.document_file:
-                vehicle_photo = photo_document.document_file
-
-            data = {
+            vehicle_summary = {
                 "vehicle_assignment_id": str(assignment.id),
                 "vehicle_id": str(vehicle.id),
                 "vehicle_number": vehicle.vehicle_number,
+                "registration_number": vehicle.registration_number,
                 "vehicle_type": vehicle.vehicle_type,
+                "model": vehicle.model,
+                "manufacturer": vehicle.manufacturer,
+                "capacity": vehicle.capacity,
+                "status": vehicle.status,
                 "vehicle_photo": vehicle_photo,
                 "route_id": str(route.id),
                 "route_name": route.route_name,
+                "route_code": route.route_code,
+                "source": route.source,
+                "destination": route.destination,
+                "stop_count": stop_count,
+                "student_count": student_count,
+                "attendant": (
+                    {
+                        "name": assignment.attendant.name,
+                        "mobile": assignment.attendant.mobile,
+                    }
+                    if assignment.attendant
+                    else None
+                ),
+                "effective_from": str(assignment.effective_from),
+                "effective_to": (
+                    str(assignment.effective_to) if assignment.effective_to else None
+                ),
+            }
+
+            data = {
+                # OLD flat keys kept so the current app keeps working
+                "vehicle_assignment_id": vehicle_summary["vehicle_assignment_id"],
+                "vehicle_id": vehicle_summary["vehicle_id"],
+                "vehicle_number": vehicle_summary["vehicle_number"],
+                "vehicle_type": vehicle_summary["vehicle_type"],
+                "vehicle_photo": vehicle_summary["vehicle_photo"],
+                "route_id": vehicle_summary["route_id"],
+                "route_name": vehicle_summary["route_name"],
+                # NEW
+                "driver": driver_data,
+                "vehicle_summary": vehicle_summary,
             }
 
             application_logger.info(
@@ -7480,10 +7567,11 @@ class MyAssignedVehicleAPIView(APIView):
                 user_id=user_id,
                 error=str(e),
             )
-
             return CustomResponse.errorResponse(
                 description="Failed to fetch assigned vehicle.",
+                status=500,
             )
+
 
 
 class CreateTripAPIView(APIView):
@@ -10616,3 +10704,855 @@ class DeleteTransportFeeRuleAPIView(APIView):
             return CustomResponse.errorResponse(
                 description="Failed to delete transport fee rule."
             )
+
+
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_time
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.views import APIView
+
+from apps.school.models.school import AcademicYear, Staff
+from apps.transport.models import (
+    RouteStop,
+    StudentTransport,
+    Trip,
+    TripAttendance,
+    TripEvent,
+    TripSchedule,
+    TripStopStatus,
+    VehicleAssignment,
+)
+from shared.helpers.family_zone import parse_uuid
+from shared.mixins import CustomResponse
+from shared.permissions import HasPermission
+from shared.utils.logger import application_logger
+
+SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+START_WINDOW_MINUTES = 60          # driver may start up to 60 min early
+VALID_WEEKDAYS = {1, 2, 3, 4, 5, 6, 7}
+
+
+# =====================================================================
+# HELPERS
+# =====================================================================
+def school_now():
+    return timezone.now().astimezone(SCHOOL_TIME_ZONE)
+
+
+def school_today():
+    return school_now().date()
+
+
+def get_school_driver(request):
+    return Staff.objects.filter(
+        user=request.user,
+        school=request.school,
+        staff_type=Staff.StaffType.DRIVER,
+        status=Staff.Status.ACTIVE,
+    ).first()
+
+
+def ordered_route_stops(route, direction):
+    """PICKUP = stop_order ASC (home -> school), DROP = DESC (school -> home)."""
+    order = "stop_order" if direction == TripSchedule.Direction.PICKUP else "-stop_order"
+    return RouteStop.objects.select_related("stop").filter(route=route).order_by(order)
+
+
+def stop_time(route_stop, direction):
+    return route_stop.pickup_time if direction == TripSchedule.Direction.PICKUP else route_stop.drop_time
+
+
+def schedule_students(schedule):
+    """
+    Students who ride this schedule.
+    1. students linked directly (pickup_schedule / drop_schedule)
+    2. fallback for old data: students on the same vehicle assignment with
+       no schedule linked yet and a matching trip_type
+    """
+    base = StudentTransport.objects.filter(
+        school=schedule.school,
+        status=StudentTransport.Status.ACTIVE,
+    )
+
+    if schedule.direction == TripSchedule.Direction.PICKUP:
+        linked = Q(pickup_schedule=schedule)
+        fallback = Q(
+            pickup_schedule__isnull=True,
+            vehicle_assignment=schedule.vehicle_assignment,
+            trip_type__in=[StudentTransport.TripType.PICKUP, StudentTransport.TripType.BOTH],
+        )
+    else:
+        linked = Q(drop_schedule=schedule)
+        fallback = Q(
+            drop_schedule__isnull=True,
+            vehicle_assignment=schedule.vehicle_assignment,
+            trip_type__in=[StudentTransport.TripType.DROPOFF, StudentTransport.TripType.BOTH],
+        )
+
+    return base.filter(linked | fallback).select_related("student")
+
+
+def parse_working_days(value):
+    if value is None:
+        return None, None
+    if not isinstance(value, list) or not value:
+        return None, "working_days must be a non-empty list like [1,2,3,4,5,6]."
+    try:
+        days = sorted({int(d) for d in value})
+    except (TypeError, ValueError):
+        return None, "working_days must contain numbers 1-7."
+    if not set(days) <= VALID_WEEKDAYS:
+        return None, "working_days must contain numbers 1 (Mon) to 7 (Sun)."
+    return days, None
+
+
+def schedule_to_dict(schedule, trip=None):
+    va = schedule.vehicle_assignment
+    return {
+        "id": str(schedule.id),
+        "name": schedule.name,
+        "shift": schedule.shift,
+        "direction": schedule.direction,
+        "round_number": schedule.round_number,
+        "start_time": schedule.start_time.strftime("%H:%M") if schedule.start_time else None,
+        "end_time": schedule.end_time.strftime("%H:%M") if schedule.end_time else None,
+        "working_days": schedule.working_days,
+        "effective_from": str(schedule.effective_from),
+        "effective_to": str(schedule.effective_to) if schedule.effective_to else None,
+        "status": schedule.status,
+        "remarks": schedule.remarks,
+        "academic_year_id": str(schedule.academic_year_id),
+        "vehicle_assignment_id": str(va.id),
+        "vehicle_id": str(va.vehicle_id),
+        "vehicle_number": va.vehicle.vehicle_number,
+        "route_id": str(va.route_id),
+        "route_name": va.route.route_name,
+        "driver_name": va.driver.name if va.driver_id else None,
+        "today_trip": (
+            {"trip_id": str(trip.id), "status": trip.status}
+            if trip else None
+        ),
+    }
+
+
+SCHEDULE_SELECT = (
+    "vehicle_assignment",
+    "vehicle_assignment__vehicle",
+    "vehicle_assignment__route",
+    "vehicle_assignment__driver",
+    "vehicle_assignment__attendant",
+)
+
+
+# =====================================================================
+# ADMIN: CREATE SCHEDULE
+# =====================================================================
+class CreateTripScheduleAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "trip.schedule.create"
+
+    def post(self, request):
+        school = request.school
+        data = request.data
+
+        application_logger.info(
+            "trip_schedule_create_started",
+            requested_by=str(request.user.id),
+            school_id=str(school.id) if school else None,
+        )
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        for field in ("vehicle_assignment_id", "shift", "direction", "start_time", "effective_from"):
+            if not data.get(field):
+                return CustomResponse.errorResponse(description=f"{field} is required.")
+
+        vehicle_assignment = (
+            VehicleAssignment.objects
+            .select_related("vehicle", "route")
+            .filter(
+                id=parse_uuid(data.get("vehicle_assignment_id")),
+                school=school,
+                status=VehicleAssignment.Status.ACTIVE,
+            )
+            .first()
+        )
+        if vehicle_assignment is None:
+            return CustomResponse.errorResponse(description="Active vehicle assignment not found.")
+
+        shift = data.get("shift")
+        if shift not in TripSchedule.Shift.values:
+            return CustomResponse.errorResponse(
+                description=f"shift must be one of {TripSchedule.Shift.values}."
+            )
+
+        direction = data.get("direction")
+        if direction not in TripSchedule.Direction.values:
+            return CustomResponse.errorResponse(
+                description=f"direction must be one of {TripSchedule.Direction.values}."
+            )
+
+        try:
+            round_number = int(data.get("round_number", 1))
+        except (TypeError, ValueError):
+            return CustomResponse.errorResponse(description="round_number must be a number.")
+        if not 1 <= round_number <= 5:
+            return CustomResponse.errorResponse(description="round_number must be between 1 and 5.")
+
+        start_time = parse_time(str(data.get("start_time")))
+        if start_time is None:
+            return CustomResponse.errorResponse(description="start_time must be HH:MM.")
+
+        end_time = None
+        if data.get("end_time"):
+            end_time = parse_time(str(data.get("end_time")))
+            if end_time is None or end_time <= start_time:
+                return CustomResponse.errorResponse(
+                    description="end_time must be HH:MM and after start_time."
+                )
+
+        effective_from = parse_date(str(data.get("effective_from")))
+        if effective_from is None:
+            return CustomResponse.errorResponse(description="effective_from must be YYYY-MM-DD.")
+
+        effective_to = None
+        if data.get("effective_to"):
+            effective_to = parse_date(str(data.get("effective_to")))
+            if effective_to is None or effective_to < effective_from:
+                return CustomResponse.errorResponse(
+                    description="effective_to must be YYYY-MM-DD and not before effective_from."
+                )
+
+        working_days, error = parse_working_days(data.get("working_days"))
+        if error:
+            return CustomResponse.errorResponse(description=error)
+
+        if data.get("academic_year_id"):
+            academic_year = AcademicYear.objects.filter(
+                id=parse_uuid(data.get("academic_year_id")), school=school,
+            ).first()
+        else:
+            academic_year = AcademicYear.objects.filter(
+                school=school,
+                status=AcademicYear.Status.ACTIVE,
+                start_date__lte=effective_from,
+                end_date__gte=effective_from,
+            ).first()
+        if academic_year is None:
+            return CustomResponse.errorResponse(description="Academic year not found.")
+
+        clash = TripSchedule.objects.filter(
+            school=school,
+            vehicle_assignment__vehicle=vehicle_assignment.vehicle,
+            status=TripSchedule.Status.ACTIVE,
+            start_time=start_time,
+        ).filter(Q(effective_to__isnull=True) | Q(effective_to__gte=effective_from)).first()
+        if clash:
+            return CustomResponse.errorResponse(
+                description=f"This bus already has schedule '{clash.name}' at {start_time:%H:%M}."
+            )
+
+        name = data.get("name") or (
+            f"{vehicle_assignment.vehicle.vehicle_number} - "
+            f"{TripSchedule.Shift(shift).label} {TripSchedule.Direction(direction).label.split(' ')[0]}"
+            f" - Round {round_number}"
+        )
+
+        try:
+            schedule = TripSchedule.objects.create(
+                school=school,
+                branch=vehicle_assignment.branch,
+                academic_year=academic_year,
+                vehicle_assignment=vehicle_assignment,
+                name=name[:100],
+                shift=shift,
+                direction=direction,
+                round_number=round_number,
+                start_time=start_time,
+                end_time=end_time,
+                working_days=working_days or [1, 2, 3, 4, 5, 6],
+                effective_from=effective_from,
+                effective_to=effective_to,
+                remarks=data.get("remarks"),
+            )
+        except IntegrityError:
+            return CustomResponse.errorResponse(
+                description="Same shift / direction / round already exists for this bus and route."
+            )
+        except Exception as e:
+            application_logger.exception(
+                "trip_schedule_create_failed",
+                requested_by=str(request.user.id),
+                school_id=str(school.id),
+                error=str(e),
+            )
+            return CustomResponse.errorResponse(description="Failed to create schedule.", status=500)
+
+        application_logger.info(
+            "trip_schedule_created",
+            requested_by=str(request.user.id),
+            school_id=str(school.id),
+            schedule_id=str(schedule.id),
+        )
+
+        schedule = TripSchedule.objects.select_related(*SCHEDULE_SELECT).get(id=schedule.id)
+        return CustomResponse.successResponse(
+            data=schedule_to_dict(schedule),
+            description="Trip schedule created successfully.",
+            status=201,
+        )
+
+
+# =====================================================================
+# ADMIN: LIST SCHEDULES
+# =====================================================================
+class TripScheduleListAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "trip.schedule.view"
+
+    def get(self, request):
+        school = request.school
+        params = request.query_params
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        schedules = TripSchedule.objects.select_related(*SCHEDULE_SELECT).filter(school=school)
+
+        filters = {
+            "vehicle_assignment_id": "vehicle_assignment_id",
+            "vehicle_id": "vehicle_assignment__vehicle_id",
+            "route_id": "vehicle_assignment__route_id",
+            "driver_id": "vehicle_assignment__driver_id",
+        }
+        for param, lookup in filters.items():
+            if params.get(param):
+                value = parse_uuid(params.get(param))
+                if value is None:
+                    return CustomResponse.errorResponse(description=f"Invalid {param}.")
+                schedules = schedules.filter(**{lookup: value})
+
+        for field in ("shift", "direction", "status"):
+            if params.get(field):
+                schedules = schedules.filter(**{field: params.get(field).upper()})
+
+        schedules = schedules.order_by("start_time", "round_number")
+
+        today = school_today()
+        today_trips = {
+            t.schedule_id: t
+            for t in Trip.objects.filter(schedule__in=schedules, trip_date=today)
+        }
+
+        data = [schedule_to_dict(s, today_trips.get(s.id)) for s in schedules]
+
+        return CustomResponse.successResponse(
+            data=data,
+            total=len(data),
+            description="Trip schedules fetched successfully.",
+        )
+
+
+# =====================================================================
+# ADMIN: UPDATE / DELETE SCHEDULE
+# =====================================================================
+class UpdateTripScheduleAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permissions = {
+        "PATCH": "trip.schedule.update",
+        "DELETE": "trip.schedule.delete",
+    }
+
+    def _get(self, request, schedule_id):
+        return (
+            TripSchedule.objects
+            .select_related(*SCHEDULE_SELECT)
+            .filter(id=schedule_id, school=request.school)
+            .first()
+        )
+
+    def patch(self, request, schedule_id):
+        schedule = self._get(request, schedule_id)
+        if schedule is None:
+            return CustomResponse.errorResponse(description="Schedule not found.", status=404)
+
+        data = request.data
+        update_fields = []
+
+        if "name" in data:
+            if not data.get("name"):
+                return CustomResponse.errorResponse(description="name cannot be empty.")
+            schedule.name = str(data.get("name"))[:100]
+            update_fields.append("name")
+
+        if "start_time" in data:
+            value = parse_time(str(data.get("start_time")))
+            if value is None:
+                return CustomResponse.errorResponse(description="start_time must be HH:MM.")
+            schedule.start_time = value
+            update_fields.append("start_time")
+
+        if "end_time" in data:
+            value = parse_time(str(data.get("end_time"))) if data.get("end_time") else None
+            if data.get("end_time") and value is None:
+                return CustomResponse.errorResponse(description="end_time must be HH:MM.")
+            schedule.end_time = value
+            update_fields.append("end_time")
+
+        if schedule.end_time and schedule.end_time <= schedule.start_time:
+            return CustomResponse.errorResponse(description="end_time must be after start_time.")
+
+        if "working_days" in data:
+            days, error = parse_working_days(data.get("working_days"))
+            if error:
+                return CustomResponse.errorResponse(description=error)
+            schedule.working_days = days
+            update_fields.append("working_days")
+
+        if "effective_to" in data:
+            value = parse_date(str(data.get("effective_to"))) if data.get("effective_to") else None
+            if data.get("effective_to") and (value is None or value < schedule.effective_from):
+                return CustomResponse.errorResponse(
+                    description="effective_to must be YYYY-MM-DD and not before effective_from."
+                )
+            schedule.effective_to = value
+            update_fields.append("effective_to")
+
+        if "status" in data:
+            value = str(data.get("status")).upper()
+            if value not in TripSchedule.Status.values:
+                return CustomResponse.errorResponse(
+                    description=f"status must be one of {TripSchedule.Status.values}."
+                )
+            schedule.status = value
+            update_fields.append("status")
+
+        if "remarks" in data:
+            schedule.remarks = data.get("remarks")
+            update_fields.append("remarks")
+
+        if not update_fields:
+            return CustomResponse.errorResponse(description="Nothing to update.")
+
+        schedule.save(update_fields=update_fields + ["updated_at", "updated_by"])
+
+        application_logger.info(
+            "trip_schedule_updated",
+            requested_by=str(request.user.id),
+            school_id=str(request.school.id),
+            schedule_id=str(schedule.id),
+            fields=update_fields,
+        )
+
+        return CustomResponse.successResponse(
+            data=schedule_to_dict(schedule),
+            description="Trip schedule updated successfully.",
+        )
+
+    def delete(self, request, schedule_id):
+        schedule = self._get(request, schedule_id)
+        if schedule is None:
+            return CustomResponse.errorResponse(description="Schedule not found.", status=404)
+
+        if Trip.objects.filter(schedule=schedule, status=Trip.Status.STARTED).exists():
+            return CustomResponse.errorResponse(
+                description="A trip from this schedule is running. End it first."
+            )
+
+        with transaction.atomic():
+            StudentTransport.objects.filter(pickup_schedule=schedule).update(pickup_schedule=None)
+            StudentTransport.objects.filter(drop_schedule=schedule).update(drop_schedule=None)
+            schedule.is_deleted = True
+            schedule.status = TripSchedule.Status.INACTIVE
+            schedule.save(update_fields=["is_deleted", "status", "updated_at", "updated_by"])
+
+        application_logger.info(
+            "trip_schedule_deleted",
+            requested_by=str(request.user.id),
+            school_id=str(request.school.id),
+            schedule_id=str(schedule.id),
+        )
+        return CustomResponse.successResponse(description="Trip schedule deleted successfully.")
+
+
+# =====================================================================
+# ADMIN: ASSIGN / REMOVE STUDENTS ON A SCHEDULE
+# =====================================================================
+class TripScheduleStudentsAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "trip.schedule.update"
+
+    def post(self, request, schedule_id):
+        school = request.school
+        schedule = (
+            TripSchedule.objects
+            .select_related("vehicle_assignment__route")
+            .filter(id=schedule_id, school=school)
+            .first()
+        )
+        if schedule is None:
+            return CustomResponse.errorResponse(description="Schedule not found.", status=404)
+
+        ids = request.data.get("student_transport_ids") or []
+        action = str(request.data.get("action", "ADD")).upper()
+
+        if not isinstance(ids, list) or not ids:
+            return CustomResponse.errorResponse(description="student_transport_ids must be a non-empty list.")
+        if action not in ("ADD", "REMOVE"):
+            return CustomResponse.errorResponse(description="action must be ADD or REMOVE.")
+
+        uuids = [parse_uuid(i) for i in ids]
+        if None in uuids:
+            return CustomResponse.errorResponse(description="student_transport_ids has an invalid id.")
+
+        rows = list(
+            StudentTransport.objects.select_related("student").filter(
+                id__in=uuids, school=school, status=StudentTransport.Status.ACTIVE,
+            )
+        )
+        found = {r.id for r in rows}
+        not_found = [str(u) for u in uuids if u not in found]
+
+        field = "pickup_schedule" if schedule.direction == TripSchedule.Direction.PICKUP else "drop_schedule"
+        stop_field = "pickup_stop_id" if field == "pickup_schedule" else "drop_stop_id"
+
+        route_stop_ids = set(
+            RouteStop.objects.filter(route=schedule.vehicle_assignment.route).values_list("stop_id", flat=True)
+        )
+
+        updated, skipped = [], []
+        with transaction.atomic():
+            for row in rows:
+                if action == "ADD":
+                    stop_id = getattr(row, stop_field)
+                    if stop_id and stop_id not in route_stop_ids:
+                        skipped.append({
+                            "student_transport_id": str(row.id),
+                            "student": str(row.student),
+                            "reason": "student's stop is not on this route",
+                        })
+                        continue
+                    setattr(row, field, schedule)
+                else:
+                    if getattr(row, f"{field}_id") != schedule.id:
+                        continue
+                    setattr(row, field, None)
+                row.save(update_fields=[field, "updated_at", "updated_by"])
+                updated.append(str(row.id))
+
+        application_logger.info(
+            "trip_schedule_students_updated",
+            requested_by=str(request.user.id),
+            school_id=str(school.id),
+            schedule_id=str(schedule.id),
+            action=action,
+            updated=len(updated),
+            skipped=len(skipped),
+            not_found=len(not_found),
+        )
+
+        return CustomResponse.successResponse(
+            data={
+                "updated": updated,
+                "skipped": skipped,
+                "not_found": not_found,
+                "total_students_on_schedule": schedule_students(schedule).count(),
+            },
+            description=f"{len(updated)} student(s) updated.",
+        )
+
+
+# =====================================================================
+# DRIVER: TODAY'S TRIPS
+# =====================================================================
+class DriverTodayTripsAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        staff = get_school_driver(request)
+        if staff is None:
+            return CustomResponse.errorResponse(
+                description="Active driver profile not found for this user.", status=404,
+            )
+
+        now = school_now()
+        today = now.date()
+
+        schedules = [
+            s for s in (
+                TripSchedule.objects
+                .select_related(*SCHEDULE_SELECT)
+                .filter(
+                    school=request.school,
+                    status=TripSchedule.Status.ACTIVE,
+                    vehicle_assignment__driver=staff,
+                    vehicle_assignment__status=VehicleAssignment.Status.ACTIVE,
+                )
+                .order_by("start_time", "round_number")
+            )
+            if s.runs_on(today)
+        ]
+
+        trips = {
+            t.schedule_id: t
+            for t in Trip.objects.filter(schedule__in=[s.id for s in schedules], trip_date=today)
+        }
+        running = Trip.objects.filter(
+            school=request.school,
+            driver=staff,
+            status=Trip.Status.STARTED,
+        ).first()
+
+        data = []
+        for s in schedules:
+            trip = trips.get(s.id)
+            start_dt = datetime.combine(today, s.start_time, tzinfo=SCHOOL_TIME_ZONE)
+            in_window = now >= start_dt - timedelta(minutes=START_WINDOW_MINUTES)
+
+            item = schedule_to_dict(s, trip)
+            item["student_count"] = schedule_students(s).count()
+            item["can_start"] = (
+                (trip is None or trip.status == Trip.Status.SCHEDULED)
+                and running is None
+                and in_window
+            )
+            item["start_allowed_from"] = (
+                start_dt - timedelta(minutes=START_WINDOW_MINUTES)
+            ).strftime("%H:%M")
+            data.append(item)
+
+        return CustomResponse.successResponse(
+            data={
+                "date": str(today),
+                "running_trip_id": str(running.id) if running else None,
+                "trips": data,
+            },
+            total=len(data),
+            description="Today's trips fetched successfully.",
+        )
+
+
+# =====================================================================
+# DRIVER: START TRIP FROM SCHEDULE
+# =====================================================================
+class StartScheduledTripAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        school = request.school
+        staff = get_school_driver(request)
+        if staff is None:
+            return CustomResponse.errorResponse(
+                description="Active driver profile not found for this user.", status=404,
+            )
+
+        schedule_id = parse_uuid(request.data.get("schedule_id"))
+        if schedule_id is None:
+            return CustomResponse.errorResponse(description="schedule_id is required.")
+
+        is_half_day = bool(request.data.get("is_half_day", False))
+        start_odometer = request.data.get("start_odometer")
+
+        now = school_now()
+        today = now.date()
+
+        application_logger.info(
+            "scheduled_trip_start_requested",
+            requested_by=str(request.user.id),
+            school_id=str(school.id),
+            staff_id=str(staff.id),
+            schedule_id=str(schedule_id),
+            is_half_day=is_half_day,
+        )
+
+        try:
+            with transaction.atomic():
+                schedule = (
+                    TripSchedule.objects
+                    .select_for_update(of=("self",))
+                    .select_related(*SCHEDULE_SELECT)
+                    .filter(id=schedule_id, school=school, status=TripSchedule.Status.ACTIVE)
+                    .first()
+                )
+                if schedule is None:
+                    return CustomResponse.errorResponse(description="Schedule not found.", status=404)
+
+                va = schedule.vehicle_assignment
+                is_substitute = va.driver_id != staff.id
+
+                if not schedule.runs_on(today):
+                    return CustomResponse.errorResponse(description="This trip is not scheduled for today.")
+
+                start_dt = datetime.combine(today, schedule.start_time, tzinfo=SCHOOL_TIME_ZONE)
+                if not is_half_day and now < start_dt - timedelta(minutes=START_WINDOW_MINUTES):
+                    return CustomResponse.errorResponse(
+                        description=(
+                            f"Too early. You can start from "
+                            f"{(start_dt - timedelta(minutes=START_WINDOW_MINUTES)):%H:%M}."
+                        )
+                    )
+
+                trip = Trip.objects.filter(schedule=schedule, trip_date=today).first()
+
+                if trip and trip.status == Trip.Status.STARTED:
+                    return self._response(trip, schedule, "Trip already running.")
+
+                if trip and trip.status in (Trip.Status.COMPLETED, Trip.Status.CANCELLED):
+                    return CustomResponse.errorResponse(
+                        description=f"Today's trip is already {trip.status.lower()}."
+                    )
+
+                other_running = (
+                    Trip.objects
+                    .filter(
+                        school=school,
+                        status=Trip.Status.STARTED,
+                    )
+                    .filter(Q(vehicle_assignment__vehicle=va.vehicle) | Q(driver=staff))
+                    .exclude(id=trip.id if trip else None)
+                    .first()
+                )
+                if other_running:
+                    return CustomResponse.errorResponse(
+                        description="This bus or driver already has a running trip. End it first.",
+                        running_trip_id=str(other_running.id),
+                    )
+
+                if trip is None:
+                    trip = Trip(
+                        school=school,
+                        branch=va.branch,
+                        vehicle_assignment=va,
+                        schedule=schedule,
+                        trip_date=today,
+                        shift=schedule.shift,
+                        scheduled_start_time=schedule.start_time,
+                        scheduled_end_time=schedule.end_time,
+                    )
+
+                trip.direction = schedule.direction
+                trip.round_number = schedule.round_number
+                trip.driver = staff
+                trip.attendant = va.attendant
+                trip.is_half_day = is_half_day
+                trip.status = Trip.Status.STARTED
+                trip.actual_start_time = timezone.now()
+                if start_odometer not in (None, ""):
+                    trip.start_odometer = int(start_odometer)
+                trip.save()
+
+                existing_stops = set(
+                    TripStopStatus.objects.filter(trip=trip).values_list("stop_id", flat=True)
+                )
+                TripStopStatus.objects.bulk_create([
+                    TripStopStatus(
+                        school=school,
+                        branch=trip.branch,
+                        trip=trip,
+                        stop=rs.stop,
+                    )
+                    for rs in ordered_route_stops(va.route, schedule.direction)
+                    if rs.stop_id not in existing_stops
+                ])
+
+                existing_students = set(
+                    TripAttendance.objects.filter(trip=trip).values_list("student_id", flat=True)
+                )
+                TripAttendance.objects.bulk_create([
+                    TripAttendance(
+                        school=school,
+                        branch=trip.branch,
+                        trip=trip,
+                        student=st.student,
+                    )
+                    for st in schedule_students(schedule)
+                    if st.student_id not in existing_students
+                ])
+
+                TripEvent.objects.create(
+                    school=school,
+                    branch=trip.branch,
+                    trip=trip,
+                    event_type=TripEvent.EventType.TRIP_STARTED,
+                    event_time=timezone.now(),
+                    remarks=(
+                        "Trip started"
+                        + (" (half day)" if is_half_day else "")
+                        + (f" by substitute driver {staff.name}" if is_substitute else "")
+                        + "."
+                    ),
+                )
+
+        except IntegrityError as e:
+            application_logger.warning(
+                "scheduled_trip_start_conflict",
+                requested_by=str(request.user.id),
+                school_id=str(school.id),
+                schedule_id=str(schedule_id),
+                error=str(e),
+            )
+            return CustomResponse.errorResponse(
+                description="This bus already has a running trip or today's trip exists.",
+            )
+        except (TypeError, ValueError):
+            return CustomResponse.errorResponse(description="start_odometer must be a number.")
+        except Exception as e:
+            application_logger.exception(
+                "scheduled_trip_start_failed",
+                requested_by=str(request.user.id),
+                school_id=str(school.id),
+                schedule_id=str(schedule_id),
+                error=str(e),
+            )
+            return CustomResponse.errorResponse(description="Failed to start trip.", status=500)
+
+        application_logger.info(
+            "scheduled_trip_started",
+            requested_by=str(request.user.id),
+            school_id=str(school.id),
+            schedule_id=str(schedule.id),
+            trip_id=str(trip.id),
+            substitute=is_substitute,
+        )
+        return self._response(trip, schedule, "Trip started successfully.")
+
+    def _response(self, trip, schedule, description):
+        route = schedule.vehicle_assignment.route
+        statuses = {s.stop_id: s for s in TripStopStatus.objects.filter(trip=trip)}
+        stops = []
+        for rs in ordered_route_stops(route, schedule.direction):
+            st = statuses.get(rs.stop_id)
+            expected = stop_time(rs, schedule.direction)
+            stops.append({
+                "stop_id": str(rs.stop_id),
+                "stop_name": rs.stop.stop_name,
+                "latitude": rs.stop.latitude,
+                "longitude": rs.stop.longitude,
+                "expected_time": expected.strftime("%H:%M") if expected else None,
+                "status": st.status if st else None,
+                "reached_time": st.reached_time if st else None,
+            })
+
+        return CustomResponse.successResponse(
+            data={
+                "trip_id": str(trip.id),
+                "schedule_id": str(schedule.id),
+                "status": trip.status,
+                "direction": trip.direction,
+                "shift": trip.shift,
+                "round_number": trip.round_number,
+                "is_half_day": trip.is_half_day,
+                "actual_start_time": trip.actual_start_time,
+                "start_odometer": trip.start_odometer,
+                "student_count": TripAttendance.objects.filter(trip=trip).count(),
+                "stops": stops,
+            },
+            description=description,
+        )
