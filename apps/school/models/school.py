@@ -1153,6 +1153,8 @@ class Staff(AuditModel):
 
     emergency_contact_mobile = models.CharField(max_length=15,null=True,blank=True,)
 
+    blood_group = models.CharField(max_length=10,null=True,blank=True,)
+
     class Meta:
 
         db_table = "staff"

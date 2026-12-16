@@ -1,4 +1,5 @@
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.utils import timezone
@@ -6,7 +7,7 @@ from django.utils.dateparse import parse_time
 from rest_framework import generics
 
 from apps.fee.models import FeeType, StudentFee
-from apps.school.models.school import Branch, Staff, Student, AcademicYear
+from apps.school.models.school import Branch, Staff, Student, AcademicYear, StaffDocument
 from apps.transport.models import Vehicle, VehicleDocument, Route, RouteStop, VehicleAssignment, StudentTransport, Stop, \
     Trip, TripAttendance, LiveLocation, TripEvent, LocationHistory, TripStopStatus, TransportFeeRule
 from shared.helpers.family_zone import parse_uuid
@@ -7352,6 +7353,21 @@ class UpdateStudentTransportAPIView(APIView):
             )
 
 
+SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+LICENSE_EXPIRING_DAYS = 30
+
+
+def _license_status(expiry_date, today):
+    if expiry_date is None:
+        return None, None
+    days_left = (expiry_date - today).days
+    if days_left < 0:
+        return "EXPIRED", days_left
+    if days_left <= LICENSE_EXPIRING_DAYS:
+        return "EXPIRING_SOON", days_left
+    return "VALID", days_left
+
+
 class MyAssignedVehicleAPIView(APIView):
     permission_classes = [
         IsAuthenticated,
@@ -7359,17 +7375,23 @@ class MyAssignedVehicleAPIView(APIView):
 
     def get(self, request):
         user_id = str(request.user.id)
+        school = request.school
 
         application_logger.info(
             "driver_assigned_vehicle_request_started",
             user_id=user_id,
+            school_id=str(school.id) if school else None,
         )
 
         try:
+            # ---------------------------------------------------------
+            # DRIVER PROFILE (only in THIS school)
+            # ---------------------------------------------------------
             staff = (
                 Staff.objects
                 .filter(
                     user=request.user,
+                    school=school,
                     staff_type=Staff.StaffType.DRIVER,
                     status=Staff.Status.ACTIVE,
                 )
@@ -7380,35 +7402,71 @@ class MyAssignedVehicleAPIView(APIView):
                 application_logger.warning(
                     "active_driver_profile_not_found",
                     user_id=user_id,
+                    school_id=str(school.id) if school else None,
                 )
-
                 return CustomResponse.errorResponse(
                     description="Active driver profile not found for this user.",
+                    status=404,
                 )
 
-            application_logger.info(
-                "active_driver_profile_found",
-                user_id=user_id,
-                staff_id=str(staff.id),
-            )
+            today = timezone.now().astimezone(SCHOOL_TIME_ZONE).date()
 
-            today = timezone.localdate()
+            # one query for photo + licence documents
+            documents = {
+                doc.document_type: doc
+                for doc in StaffDocument.objects.filter(
+                    staff=staff,
+                    document_type__in=[
+                        StaffDocument.DocumentType.PHOTO,
+                        StaffDocument.DocumentType.DRIVING_LICENSE,
+                    ],
+                )
+            }
+            photo_doc = documents.get(StaffDocument.DocumentType.PHOTO)
+            license_doc = documents.get(StaffDocument.DocumentType.DRIVING_LICENSE)
 
+            license_expiry = license_doc.expiry_date if license_doc else None
+            license_status, license_days_left = _license_status(license_expiry, today)
+
+            driver_data = {
+                "id": str(staff.id),
+                "name": staff.name,
+                "mobile": staff.mobile,
+                "photo_url": staff.profile_image
+                or (photo_doc.document_url if photo_doc else None),
+                "employee_id": staff.employee_id,
+                # "rating": float(staff.rating) if staff.rating is not None else None,
+                "designation": staff.get_staff_type_display(),
+                "department": staff.get_department_display() if staff.department else None,
+                "years_of_experience": float(staff.experience or 0),
+                "license": {
+                    "number": license_doc.document_number if license_doc else None,
+                    "valid_till": str(license_expiry) if license_expiry else None,
+                    "status": license_status,          # VALID / EXPIRING_SOON / EXPIRED / null
+                    "days_left": license_days_left,
+                    "is_verified": license_doc.is_verified if license_doc else False,
+                },
+                "blood_group": staff.blood_group,
+                "emergency_contact": {
+                    "name": staff.emergency_contact_name,
+                    "phone": staff.emergency_contact_mobile,
+                },
+            }
+
+            # ---------------------------------------------------------
+            # TODAY'S ASSIGNMENT
+            # ---------------------------------------------------------
             assignment = (
                 VehicleAssignment.objects
-                .select_related(
-                    "vehicle",
-                    "route",
-                )
+                .select_related("vehicle", "route", "attendant")
                 .filter(
+                    school=school,
                     driver=staff,
                     status=VehicleAssignment.Status.ACTIVE,
                     effective_from__lte=today,
                 )
-                .filter(
-                    Q(effective_to__isnull=True)
-                    | Q(effective_to__gte=today)
-                )
+                .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=today))
+                .order_by("-effective_from")
                 .first()
             )
 
@@ -7418,25 +7476,17 @@ class MyAssignedVehicleAPIView(APIView):
                     user_id=user_id,
                     staff_id=str(staff.id),
                 )
-
                 return CustomResponse.successResponse(
-                    data=None,
+                    data={
+                        "driver": driver_data,
+                        "vehicle_summary": None,
+                    },
                     description="No vehicle assigned to this driver.",
                 )
-
-            application_logger.info(
-                "driver_vehicle_assignment_found",
-                user_id=user_id,
-                staff_id=str(staff.id),
-                vehicle_assignment_id=str(assignment.id),
-                vehicle_id=str(assignment.vehicle.id),
-                route_id=str(assignment.route.id),
-            )
 
             vehicle = assignment.vehicle
             route = assignment.route
 
-            # Get active vehicle photo
             photo_document = (
                 vehicle.documents
                 .filter(
@@ -7446,20 +7496,57 @@ class MyAssignedVehicleAPIView(APIView):
                 )
                 .first()
             )
+            vehicle_photo = photo_document.document_file if photo_document else None
 
-            vehicle_photo = None
+            stop_count = RouteStop.objects.filter(route=route).count()
+            student_count = assignment.student_assignments.filter(
+                status="ACTIVE",
+            ).count()
 
-            if photo_document and photo_document.document_file:
-                vehicle_photo = photo_document.document_file
-
-            data = {
+            vehicle_summary = {
                 "vehicle_assignment_id": str(assignment.id),
                 "vehicle_id": str(vehicle.id),
                 "vehicle_number": vehicle.vehicle_number,
+                "registration_number": vehicle.registration_number,
                 "vehicle_type": vehicle.vehicle_type,
+                "model": vehicle.model,
+                "manufacturer": vehicle.manufacturer,
+                "capacity": vehicle.capacity,
+                "status": vehicle.status,
                 "vehicle_photo": vehicle_photo,
                 "route_id": str(route.id),
                 "route_name": route.route_name,
+                "route_code": route.route_code,
+                "source": route.source,
+                "destination": route.destination,
+                "stop_count": stop_count,
+                "student_count": student_count,
+                "attendant": (
+                    {
+                        "name": assignment.attendant.name,
+                        "mobile": assignment.attendant.mobile,
+                    }
+                    if assignment.attendant
+                    else None
+                ),
+                "effective_from": str(assignment.effective_from),
+                "effective_to": (
+                    str(assignment.effective_to) if assignment.effective_to else None
+                ),
+            }
+
+            data = {
+                # OLD flat keys kept so the current app keeps working
+                "vehicle_assignment_id": vehicle_summary["vehicle_assignment_id"],
+                "vehicle_id": vehicle_summary["vehicle_id"],
+                "vehicle_number": vehicle_summary["vehicle_number"],
+                "vehicle_type": vehicle_summary["vehicle_type"],
+                "vehicle_photo": vehicle_summary["vehicle_photo"],
+                "route_id": vehicle_summary["route_id"],
+                "route_name": vehicle_summary["route_name"],
+                # NEW
+                "driver": driver_data,
+                "vehicle_summary": vehicle_summary,
             }
 
             application_logger.info(
@@ -7480,10 +7567,11 @@ class MyAssignedVehicleAPIView(APIView):
                 user_id=user_id,
                 error=str(e),
             )
-
             return CustomResponse.errorResponse(
                 description="Failed to fetch assigned vehicle.",
+                status=500,
             )
+
 
 
 class CreateTripAPIView(APIView):
