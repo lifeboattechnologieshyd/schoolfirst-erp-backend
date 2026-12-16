@@ -233,49 +233,80 @@ class CalendarEventListAPIView(APIView):
                 calendar=calendar,
             )
 
-        # ----------------------------------------------------
-        # Student applicable targets
-        # ----------------------------------------------------
+        # # ----------------------------------------------------
+        # # Student applicable targets
+        # # ----------------------------------------------------
+        #
+        # events = events.filter(
+        #     Q(
+        #         targets__target_type=CalendarEventTarget.TargetType.SCHOOL,
+        #     )
+        #     |
+        #     Q(
+        #         targets__target_type=CalendarEventTarget.TargetType.BRANCH,
+        #         targets__branch=student.branch,
+        #     )
+        #     |
+        #     Q(
+        #         targets__target_type=CalendarEventTarget.TargetType.GRADE,
+        #         targets__grade=student.grade,
+        #     )
+        #     |
+        #     Q(
+        #         targets__target_type=CalendarEventTarget.TargetType.SECTION,
+        #         targets__section=student.section,
+        #     )
+        #     |
+        #     Q(
+        #         targets__target_type=CalendarEventTarget.TargetType.STUDENT,
+        #         targets__student=student,
+        #     )
+        # )
 
-        events = events.filter(
-            Q(
-                targets__target_type=CalendarEventTarget.TargetType.SCHOOL,
-            )
-            |
-            Q(
+        target_q = (
+                Q(targets__target_type=CalendarEventTarget.TargetType.SCHOOL)
+                | Q(
+            targets__target_type=CalendarEventTarget.TargetType.GRADE,
+            targets__grade=student.grade,
+        )
+                | Q(
+            targets__target_type=CalendarEventTarget.TargetType.STUDENT,
+            targets__student=student,
+        )
+        )
+
+        if student.branch_id:
+            target_q |= Q(
                 targets__target_type=CalendarEventTarget.TargetType.BRANCH,
                 targets__branch=student.branch,
             )
-            |
-            Q(
-                targets__target_type=CalendarEventTarget.TargetType.GRADE,
-                targets__grade=student.grade,
-            )
-            |
-            Q(
+
+        if student.section_id:
+            target_q |= Q(
                 targets__target_type=CalendarEventTarget.TargetType.SECTION,
                 targets__section=student.section,
             )
-            |
-            Q(
-                targets__target_type=CalendarEventTarget.TargetType.STUDENT,
-                targets__student=student,
-            )
+
+        year_q = (
+                Q(targets__academic_year__isnull=True)
+                | Q(targets__academic_year=student.academic_year)
         )
+
+        events = events.filter(target_q & year_q)
 
         # ----------------------------------------------------
         # Academic year
         # ----------------------------------------------------
 
-        events = events.filter(
-            Q(
-                targets__academic_year__isnull=True,
-            )
-            |
-            Q(
-                targets__academic_year=student.academic_year,
-            )
-        )
+        # events = events.filter(
+        #     Q(
+        #         targets__academic_year__isnull=True,
+        #     )
+        #     |
+        #     Q(
+        #         targets__academic_year=student.academic_year,
+        #     )
+        # )
 
         # ----------------------------------------------------
         # Filters
@@ -353,12 +384,16 @@ class CalendarEventListAPIView(APIView):
         # Pagination
         # ----------------------------------------------------
 
-        paginator = CustomPageNumberPagination()
 
-        events = paginator.paginate_queryset(
-            events,
-            request,
-        )
+        use_pagination = not (parsed_from_date and parsed_to_date)
+
+        if use_pagination:
+            paginator = CustomPageNumberPagination()
+            page = paginator.paginate_queryset(events, request)
+            total_count = paginator.page.paginator.count  # real total, all pages
+        else:
+            page = list(events)
+            total_count = len(page)
 
         # ----------------------------------------------------
         # Response
@@ -366,7 +401,7 @@ class CalendarEventListAPIView(APIView):
 
         data = []
 
-        for event in events:
+        for event in page:
 
             data.append({
                 "id": str(event.id),
@@ -396,7 +431,7 @@ class CalendarEventListAPIView(APIView):
         )
 
         return CustomResponse.successResponse(
-            total_count=len(data),
+            total_count=total_count,
             description="Calendar events fetched successfully.",
             data=data,
         )
