@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "a219382e-bdfc-405a-863c-d51b48e014d5",
+    "_postman_id": "c9c245db-bc88-4471-8ec3-44d4e29724ce",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -17445,6 +17445,38 @@
           }
         },
         {
+          "name": "Teacher Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/teacher/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "teacher",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: TeacherDashboardAPIView (apps.backoffice.views.school)\nPermission: teacher_dashboard.view\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
           "name": "Banner Create [POST]",
           "request": {
             "method": "POST",
@@ -20669,6 +20701,298 @@
             },
             "description": "View: DeleteTransportFeeRuleAPIView (apps.backoffice.views.transport)\nPermission: transport_fee_rule.delete\nBody/query fields are read from the code; example values are placeholders."
           }
+        },
+        {
+          "name": "Create Trip Schedule [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/trip/schedule/create",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "trip",
+                "schedule",
+                "create"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"shift\": \"Sample shift\",\n  \"direction\": \"Sample direction\",\n  \"end_time\": \"09:00\",\n  \"effective_to\": \"Sample effective to\",\n  \"academic_year_id\": \"{{academicYearId}}\",\n  \"working_days\": [\n    0,\n    1,\n    2,\n    3,\n    4\n  ],\n  \"name\": \"Sample name\",\n  \"vehicle_assignment_id\": \"{{vehicleAssignmentId}}\",\n  \"start_time\": \"09:00\",\n  \"effective_from\": \"Sample effective from\",\n  \"round_number\": 1,\n  \"remarks\": \"Sample remarks\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: CreateTripScheduleAPIView (apps.backoffice.views.transport)\nPermission: trip.schedule.create\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Trip Schedule List [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/trip/schedule",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "trip",
+                "schedule"
+              ],
+              "query": [
+                {
+                  "key": "vehicle_assignment_id",
+                  "value": "{{vehicleAssignmentId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "vehicle_id",
+                  "value": "{{vehicleId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "route_id",
+                  "value": "{{routeId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "driver_id",
+                  "value": "{{driverId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "shift",
+                  "value": "Sample shift",
+                  "disabled": true
+                },
+                {
+                  "key": "direction",
+                  "value": "Sample direction",
+                  "disabled": true
+                },
+                {
+                  "key": "status",
+                  "value": "ACTIVE",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: TripScheduleListAPIView (apps.backoffice.views.transport)\nPermission: trip.schedule.view\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Update Trip Schedule [PATCH]",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/trip/schedule/:schedule_id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "trip",
+                "schedule",
+                ":schedule_id"
+              ],
+              "variable": [
+                {
+                  "key": "schedule_id",
+                  "value": "{{scheduleId}}"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Sample name\",\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"working_days\": [\n    0,\n    1,\n    2,\n    3,\n    4\n  ],\n  \"effective_to\": \"Sample effective to\",\n  \"status\": \"ACTIVE\",\n  \"remarks\": \"Sample remarks\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: UpdateTripScheduleAPIView (apps.backoffice.views.transport)\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Update Trip Schedule [DELETE]",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/trip/schedule/:schedule_id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "trip",
+                "schedule",
+                ":schedule_id"
+              ],
+              "variable": [
+                {
+                  "key": "schedule_id",
+                  "value": "{{scheduleId}}"
+                }
+              ]
+            },
+            "description": "View: UpdateTripScheduleAPIView (apps.backoffice.views.transport)\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Trip Schedule Students [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/trip/schedule/:schedule_id/students",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "trip",
+                "schedule",
+                ":schedule_id",
+                "students"
+              ],
+              "variable": [
+                {
+                  "key": "schedule_id",
+                  "value": "{{scheduleId}}"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"student_transport_ids\": [\n    \"{{studentTransportId}}\"\n  ],\n  \"action\": \"Sample action\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: TripScheduleStudentsAPIView (apps.backoffice.views.transport)\nPermission: trip.schedule.update\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Driver Today Trips [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/driver/today-trips",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "driver",
+                "today-trips"
+              ]
+            },
+            "description": "View: DriverTodayTripsAPIView (apps.backoffice.views.transport)\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Start Scheduled Trip [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/driver/trip/start",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "driver",
+                "trip",
+                "start"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"start_odometer\": \"Sample start odometer\",\n  \"schedule_id\": \"{{scheduleId}}\",\n  \"is_half_day\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: StartScheduledTripAPIView (apps.backoffice.views.transport)\nBody/query fields are read from the code; example values are placeholders."
+          }
         }
       ]
     },
@@ -22087,17 +22411,17 @@
       "type": "string"
     },
     {
+      "key": "scheduleId",
+      "value": "",
+      "type": "string"
+    },
+    {
       "key": "examinationTypeId",
       "value": "",
       "type": "string"
     },
     {
       "key": "examinationId",
-      "value": "",
-      "type": "string"
-    },
-    {
-      "key": "scheduleId",
       "value": "",
       "type": "string"
     },

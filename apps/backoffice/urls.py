@@ -106,7 +106,9 @@ from apps.backoffice.views.transport import CreateVehicleAPIView, VehicleListAPI
     LiveLocationAPIView, LocationHistoryAPIView, StartTripAPIView, EndTripAPIView, CreateVehicleAssignmentAPIView, \
     VehicleAssignmentListAPIView, CreateRouteStopAPIView, RouteStopListAPIView, UpdateRouteStopAPIView, \
     StudentTransportListAPIView, MyAssignedVehicleAPIView, RouteDetailsAPIView, CreateTransportFeeRuleAPIView, \
-    TransportFeeRuleListAPIView, UpdateTransportFeeRuleAPIView, DeleteTransportFeeRuleAPIView
+    TransportFeeRuleListAPIView, UpdateTransportFeeRuleAPIView, DeleteTransportFeeRuleAPIView, \
+    CreateTripScheduleAPIView, TripScheduleListAPIView, UpdateTripScheduleAPIView, TripScheduleStudentsAPIView, \
+    DriverTodayTripsAPIView, StartScheduledTripAPIView
 from apps.backoffice.views.vocabbee import GradesList, SubjectCrud, SubjectDeleteAPIView, WordsCrud, \
     UploadWords, DashboardAPIView, TournamentCreateAPIView, TournamentDetailsAPIView, TournamentAssignGradesAPIView, \
     TournamentAvailableWordsAPIView, TournamentAssignQuestionsAPIView, TournamentCancelAPIView, TournamentPublishAPIView
@@ -561,6 +563,18 @@ urlpatterns = [
 
     path("transport/fee/<uuid:rule_id>/delete",DeleteTransportFeeRuleAPIView.as_view(),),
 
+    path("trip/schedule/create", CreateTripScheduleAPIView.as_view()),
+
+    path("trip/schedule", TripScheduleListAPIView.as_view()),
+
+    path("trip/schedule/<uuid:schedule_id>", UpdateTripScheduleAPIView.as_view()),
+
+    path("trip/schedule/<uuid:schedule_id>/students", TripScheduleStudentsAPIView.as_view()),
+
+    path("driver/today-trips", DriverTodayTripsAPIView.as_view()),
+
+    path("driver/trip/start", StartScheduledTripAPIView.as_view()),
+
 
 
 
@@ -923,6 +937,8 @@ urlpatterns = [
     path("calendar/dashboard",AcademicCalendarDashboardAPIView.as_view()),
 
     path("dashboard/calendar/principal",PrincipalCalendarDashboardAPIView.as_view()),
+
+    path("teacher/dashboard",TeacherDashboardAPIView.as_view()),
 
 
     path("messaging/inbox", TeacherInboxAPIView.as_view(),),

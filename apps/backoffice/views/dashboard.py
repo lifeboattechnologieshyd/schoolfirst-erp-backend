@@ -3361,3 +3361,722 @@ class PrincipalCalendarDashboardAPIView(APIView):
             data=data,
             description="Calendar fetched successfully.",
         )
+
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from django.db.models import Count, Q, Sum
+from django.utils import timezone
+from django.utils.dateparse import parse_date
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.views import APIView
+
+from apps.activities.models import Activities
+from apps.attendance.models import Leave, StaffAttendance, StudentAttendance
+from apps.calendar.models import AcademicCalendarHoliday, CalendarEvent
+from apps.examination.models import Examination, ExaminationResult, ExaminationSchedule
+from apps.homework.models import Homework, HomeworkSubmission
+from apps.messaging.models import Conversation
+from apps.remarks.models import Remark
+from apps.school.models.school import Section, Staff, Student
+from apps.timetable.models import Timetable, TimetableEntry, TimetableSubstitution
+from shared.mixins import CustomResponse
+from shared.utils.logger import application_logger
+
+SCHOOL_TIME_ZONE = ZoneInfo("Asia/Kolkata")
+ANNUAL_LEAVE_DAYS = 24              # TODO: move to a leave-policy table
+LONG_ABSENCE_DAYS = 3               # "absent for more than 2 days"
+HOMEWORK_WINDOW_DAYS = 30
+EVENT_LIMIT = 3
+MESSAGE_LIMIT = 3
+
+TEACHER_TIPS = [
+    {
+        "title": "Classroom management",
+        "tips": [
+            {"title": "Start with a routine", "text": "Post a two-minute warm-up."},
+            {"title": "Signal transitions", "text": "Give a 30-second heads-up."},
+            {"title": "Praise specific behavior", "text": "Name exactly what went well."},
+        ],
+    },
+    {
+        "title": "Engaging every student",
+        "tips": [
+            {"title": "Cold-call kindly", "text": "Give think time before you ask."},
+            {"title": "Mix the groups", "text": "Rotate partners every week."},
+            {"title": "Exit ticket", "text": "One question before they leave."},
+        ],
+    },
+    {
+        "title": "Parent communication",
+        "tips": [
+            {"title": "Share one win", "text": "Send a positive note this week."},
+            {"title": "Be specific", "text": "Mention the skill, not just the score."},
+            {"title": "Close the loop", "text": "Reply within one school day."},
+        ],
+    },
+]
+
+PRESENT_STATUSES = [
+    StudentAttendance.AttendanceStatus.PRESENT,
+    StudentAttendance.AttendanceStatus.LATE,
+    StudentAttendance.AttendanceStatus.HALF_DAY,
+]
+
+
+# =====================================================================
+# SMALL HELPERS
+# =====================================================================
+def class_label(grade, section=None):
+    if grade and section:
+        return f"{grade.name}-{section.name}"
+    return grade.name if grade else (section.name if section else "")
+
+
+def hhmm(value):
+    return value.strftime("%H:%M") if value else None
+
+
+def greeting(now):
+    if now.hour < 12:
+        return "Good morning"
+    if now.hour < 17:
+        return "Good afternoon"
+    return "Good evening"
+
+
+def percent(part, whole):
+    return round(part * 100 / whole) if whole else 0
+
+
+# =====================================================================
+# TODAY'S SCHEDULE (timetable + substitutions)
+# =====================================================================
+def get_today_entries(school, staff, today):
+    """Own periods for today, minus periods given to a substitute,
+    plus periods this teacher is substituting."""
+    if AcademicCalendarHoliday.objects.filter(calendar__school=school, date=today).exists():
+        return [], True
+
+    day_name = today.strftime("%A").upper()          # "MONDAY"
+
+    timetables = Timetable.objects.filter(
+        school=school,
+        status=Timetable.Status.ACTIVE,
+        term__start_date__lte=today,
+        term__end_date__gte=today,
+    )
+
+    base = (
+        TimetableEntry.objects
+        .select_related("grade", "section", "subject", "period", "teacher")
+        .filter(
+            timetable__in=timetables,
+            day_of_week=day_name,
+            status=TimetableEntry.Status.ACTIVE,
+            period__is_break=False,
+        )
+    )
+
+    subs_today = TimetableSubstitution.objects.filter(
+        date=today,
+    ).exclude(status=TimetableSubstitution.Status.CANCELLED)
+
+    given_away = set(
+        subs_today.filter(original_teacher=staff).values_list("timetable_entry_id", flat=True)
+    )
+    covering = set(
+        subs_today.filter(substitute_teacher=staff).values_list("timetable_entry_id", flat=True)
+    )
+
+    own = [e for e in base.filter(teacher=staff) if e.id not in given_away]
+    subs = list(base.filter(id__in=covering))
+    for entry in subs:
+        entry.is_substitution = True
+
+    entries = own + subs
+    entries.sort(key=lambda e: e.period.start_time)
+    return entries, False
+
+
+def build_schedule(school, entries, today, now):
+    section_ids = {e.section_id for e in entries}
+
+    # attendance per section today (one query)
+    marked = {
+        row["section_id"]: row
+        for row in (
+            StudentAttendance.objects
+            .filter(school=school, attendance_date=today, section_id__in=section_ids)
+            .values("section_id")
+            .annotate(
+                marked=Count("id"),
+                present=Count("id", filter=Q(status__in=PRESENT_STATUSES)),
+            )
+        )
+    }
+    strength = {
+        row["section_id"]: row["total"]
+        for row in (
+            Student.objects
+            .filter(school=school, section_id__in=section_ids, status=Student.Status.ACTIVE)
+            .values("section_id")
+            .annotate(total=Count("id"))
+        )
+    }
+
+    now_time = now.time()
+    schedule = []
+    for e in entries:
+        start, end = e.period.start_time, e.period.end_time
+        if end and now_time > end:
+            state = "COMPLETED"
+        elif start <= now_time and (end is None or now_time <= end):
+            state = "ONGOING"
+        else:
+            state = "UPCOMING"
+
+        att = marked.get(e.section_id)
+        total = strength.get(e.section_id, 0)
+        taken = bool(att)
+
+        schedule.append({
+            "timetable_entry_id": str(e.id),
+            "start_time": hhmm(start),
+            "end_time": hhmm(end),
+            "period_name": e.period.name,
+            "grade_id": str(e.grade_id),
+            "section_id": str(e.section_id),
+            "class_name": class_label(e.grade, e.section),
+            "subject_id": str(e.subject_id),
+            "subject_name": e.subject.name,
+            "room": None,                              # not in TimetableEntry yet
+            "student_count": total,
+            "is_substitution": getattr(e, "is_substitution", False),
+            "status": state,                           # COMPLETED / ONGOING / UPCOMING
+            "attendance": {
+                "taken": taken,
+                "present_percent": percent(att["present"], att["marked"]) if att else None,
+                "needs_action": not taken,
+            },
+        })
+    return schedule
+
+
+# =====================================================================
+# CARDS
+# =====================================================================
+def attendance_card(schedule):
+    pending = {}
+    for p in schedule:
+        if p["attendance"]["needs_action"] and p["section_id"] not in pending:
+            pending[p["section_id"]] = p
+    nxt = next((p for p in schedule if p["attendance"]["needs_action"] and p["status"] != "COMPLETED"), None)
+    return {
+        "count": len(pending),
+        "next": {"class_name": nxt["class_name"], "time": nxt["start_time"]} if nxt else None,
+    }
+
+
+def homework_card(school, staff):
+    pending = (
+        HomeworkSubmission.objects
+        .filter(
+            homework__school=school,
+            homework__teacher=staff,
+            homework__status=Homework.Status.PUBLISHED,
+            status=HomeworkSubmission.Status.SUBMITTED,
+        )
+    )
+    top = (
+        pending.values("homework_id", "homework__title")
+        .annotate(n=Count("id"))
+        .order_by("-n")
+        .first()
+    )
+    return {
+        "count": pending.count(),
+        "top_homework": (
+            {"id": str(top["homework_id"]), "title": top["homework__title"], "pending": top["n"]}
+            if top else None
+        ),
+    }
+
+
+def marks_due(school, staff, entries_all, today):
+    """
+    Exam papers of subjects this teacher teaches (grade + subject), already
+    written (exam_date <= today), where some of the teacher's students have
+    no result yet.
+    """
+    pairs = {(e.grade_id, e.subject_id) for e in entries_all}
+    if not pairs:
+        return []
+
+    sections_by_pair = {}
+    for e in entries_all:
+        sections_by_pair.setdefault((e.grade_id, e.subject_id), set()).add(e.section_id)
+
+    pair_q = Q()
+    for g, s in pairs:
+        pair_q |= Q(grade_id=g, subject_id=s)
+
+    schedules = (
+        ExaminationSchedule.objects
+        .select_related("examination", "grade", "subject")
+        .filter(
+            pair_q,
+            examination__school=school,
+            examination__status__in=[Examination.Status.SCHEDULED, Examination.Status.COMPLETED],
+            exam_date__lte=today,
+        )
+    )
+
+    due = []
+    for sch in schedules:
+        section_ids = sections_by_pair.get((sch.grade_id, sch.subject_id), set())
+        students = Student.objects.filter(
+            school=school, section_id__in=section_ids, status=Student.Status.ACTIVE,
+        )
+        total = students.count()
+        if not total:
+            continue
+        entered = ExaminationResult.objects.filter(
+            examination_schedule=sch, student__in=students,
+        ).count()
+        if entered < total:
+            due.append({
+                "examination_id": str(sch.examination_id),
+                "examination_name": sch.examination.name,
+                "schedule_id": str(sch.id),
+                "class_name": sch.grade.name,
+                "subject_name": sch.subject.name,
+                "exam_date": str(sch.exam_date),
+                "deadline": str(sch.examination.result_date) if sch.examination.result_date else None,
+                "entered": entered,
+                "total": total,
+            })
+    due.sort(key=lambda d: d["deadline"] or "9999-12-31")
+    return due
+
+
+def marks_card(due, today):
+    exams = {}
+    for d in due:
+        exams.setdefault(d["examination_id"], d)
+    first = due[0] if due else None
+    return {
+        "count": len(exams),
+        "papers_pending": len(due),
+        "exam_names": [d["examination_name"] for d in exams.values()],
+        "next_deadline": first["deadline"] if first else None,
+        "deadline_is_today": bool(first and first["deadline"] == str(today)),
+    }
+
+
+def messages(school, staff):
+    convs = Conversation.objects.filter(
+        school=school, staff=staff, status=Conversation.Status.ACTIVE,
+    )
+    unread = convs.filter(staff_unread_count__gt=0).select_related("student__grade", "student__section")
+    classes = sorted({
+        class_label(c.student.grade, c.student.section)
+        for c in unread if c.student_id and c.student.grade_id
+    })
+
+    recent = (
+        convs.select_related("parent_user", "student")
+        .exclude(last_message_at__isnull=True)
+        .order_by("-last_message_at")[:MESSAGE_LIMIT]
+    )
+    items = []
+    for c in recent:
+        parent = c.parent_user
+        name = " ".join(p for p in [getattr(parent, "first_name", ""), getattr(parent, "last_name", "")] if p).strip()
+        items.append({
+            "conversation_id": str(c.id),
+            "parent_name": name or "Parent",
+            "student_name": c.student.name if c.student_id else None,
+            "last_message": c.last_message_text,
+            "last_message_at": c.last_message_at,
+            "unread_count": c.staff_unread_count,
+            "is_high_priority": c.is_high_priority,
+        })
+
+    card = {
+        "count": unread.aggregate(n=Sum("staff_unread_count"))["n"] or 0,
+        "conversations": unread.count(),
+        "classes": classes,
+    }
+    return card, {"unread": card["conversations"], "items": items}
+
+
+# =====================================================================
+# SCHOOL UPDATES
+# =====================================================================
+def upcoming_events(school, grade_ids, section_ids, today):
+    events = (
+        CalendarEvent.objects
+        .filter(
+            school=school,
+            status=CalendarEvent.Status.ACTIVE,
+            event_date__gte=today,
+        )
+        .filter(
+            Q(targets__target_type="SCHOOL")
+            | Q(targets__target_type="BRANCH")
+            | Q(targets__grade_id__in=grade_ids)
+            | Q(targets__section_id__in=section_ids)
+        )
+        .exclude(event_type__in=["HOMEWORK", "ASSIGNMENT", "FEE"])
+        .distinct()
+        .order_by("event_date", "start_time")[:EVENT_LIMIT]
+    )
+    return [
+        {
+            "id": str(e.id),
+            "title": e.title,
+            "event_type": e.event_type,
+            "date": str(e.event_date),
+            "day": e.event_date.day,
+            "month": e.event_date.strftime("%b").upper(),
+            "start_time": hhmm(e.start_time),
+            "is_all_day": e.is_all_day,
+            "location": e.description,        # no location field; description used
+            "color": e.color,
+        }
+        for e in events
+    ]
+
+
+def calendar_video(today):
+    item = (
+        Activities.objects
+        .filter(date__lte=today)
+        .exclude(youtube_video_url__isnull=True)
+        .exclude(youtube_video_url="")
+        .order_by("-date")
+        .first()
+    )
+    if not item:
+        return None
+    return {
+        "id": str(item.id),
+        "title": item.title,
+        "date": str(item.date),
+        "theme": item.theme,
+        "image": item.image,
+        "video_url": item.youtube_video_url,
+        "source": "Family Life Skills Calendar",
+    }
+
+
+def teacher_tips(today):
+    return TEACHER_TIPS[today.toordinal() % len(TEACHER_TIPS)]
+
+
+# =====================================================================
+# PRIORITY ALERTS
+# =====================================================================
+def long_absentees(school, section_ids, today):
+    """Students absent on each of the last LONG_ABSENCE_DAYS attendance days."""
+    result = []
+    for section_id in section_ids:
+        dates = list(
+            StudentAttendance.objects
+            .filter(school=school, section_id=section_id, attendance_date__lte=today)
+            .values_list("attendance_date", flat=True)
+            .distinct()
+            .order_by("-attendance_date")[:LONG_ABSENCE_DAYS]
+        )
+        if len(dates) < LONG_ABSENCE_DAYS:
+            continue
+        rows = (
+            StudentAttendance.objects
+            .filter(
+                school=school,
+                section_id=section_id,
+                attendance_date__in=dates,
+                status=StudentAttendance.AttendanceStatus.ABSENT,
+            )
+            .values("student_id")
+            .annotate(n=Count("id"))
+            .filter(n=LONG_ABSENCE_DAYS)
+        )
+        result.extend(str(r["student_id"]) for r in rows)
+    return result
+
+
+def priority_alerts(school, staff, class_teacher_section_ids, due, hw_card, today):
+    alerts = []
+
+    absentees = long_absentees(school, class_teacher_section_ids, today)
+    if absentees:
+        alerts.append({
+            "type": "ATTENDANCE",
+            "label": "Attendance",
+            "text": f"{len(absentees)} student(s) absent for more than {LONG_ABSENCE_DAYS - 1} days",
+            "student_ids": absentees,
+        })
+
+    if due:
+        d = due[0]
+        alerts.append({
+            "type": "EXAMS",
+            "label": "Exams",
+            "text": f"Marks deadline: {d['examination_name']}",
+            "deadline": d["deadline"],
+            "examination_id": d["examination_id"],
+        })
+
+    if hw_card["count"]:
+        top = hw_card["top_homework"]
+        alerts.append({
+            "type": "HOMEWORK",
+            "label": "Homework",
+            "text": (
+                f"{top['pending']} pending submissions: {top['title']}"
+                if top else f"{hw_card['count']} pending submissions"
+            ),
+            "homework_id": top["id"] if top else None,
+        })
+
+    leaves = (
+        Leave.objects
+        .filter(
+            school=school,
+            applicant_type=Leave.ApplicantType.STUDENT,
+            status=Leave.LeaveStatus.PENDING,
+            student__section_id__in=class_teacher_section_ids,
+        )
+        .order_by("start_date")
+    )
+    first_leave = leaves.first()
+    if first_leave:
+        count = leaves.count()
+        alerts.append({
+            "type": "LEAVE",
+            "label": "Leave",
+            "text": (
+                f"Leave request of {first_leave.student.name} awaiting review"
+                if count == 1 else f"{count} leave requests awaiting review"
+            ),
+            "leave_id": str(first_leave.id),
+        })
+
+    return alerts
+
+
+# =====================================================================
+# HOMEWORK COMPLETION + MY MONTH + CHECK-IN
+# =====================================================================
+def homework_completion(school, staff, today):
+    since = today - timedelta(days=HOMEWORK_WINDOW_DAYS)
+    rows = (
+        HomeworkSubmission.objects
+        .filter(
+            homework__school=school,
+            homework__teacher=staff,
+            homework__status=Homework.Status.PUBLISHED,
+            homework__assigned_date__gte=since,
+            student__section__isnull=False,
+        )
+        .values("student__grade__name", "student__section__name")
+        .annotate(
+            total=Count("id"),
+            done=Count("id", filter=Q(status__in=[
+                HomeworkSubmission.Status.SUBMITTED,
+                HomeworkSubmission.Status.CHECKED,
+            ])),
+        )
+        .order_by("student__grade__name", "student__section__name")
+    )
+    return [
+        {
+            "class_name": f"{r['student__grade__name']}-{r['student__section__name']}",
+            "submitted": r["done"],
+            "total": r["total"],
+            "percent": percent(r["done"], r["total"]),
+        }
+        for r in rows
+    ]
+
+
+def my_month(school, staff, today):
+    month_start = today.replace(day=1)
+    counts = dict(
+        StaffAttendance.objects
+        .filter(school=school, staff=staff, attendance_date__gte=month_start, attendance_date__lte=today)
+        .values_list("status")
+        .annotate(n=Count("id"))
+    )
+    S = StaffAttendance.AttendanceStatus
+
+    year_start = today.replace(month=1, day=1)
+    leave_taken = (
+        Leave.objects
+        .filter(
+            school=school,
+            applicant_type=Leave.ApplicantType.STAFF,
+            staff=staff,
+            status=Leave.LeaveStatus.APPROVED,
+            start_date__gte=year_start,
+        )
+        .aggregate(n=Sum("total_days"))["n"] or 0
+    )
+
+    remarks = Remark.objects.filter(
+        school=school, teacher=staff, date__gte=month_start, date__lte=today,
+    ).count()
+
+    return {
+        "present": counts.get(S.PRESENT, 0),
+        "late": counts.get(S.LATE, 0),
+        "absent": counts.get(S.ABSENT, 0),
+        "half_day": counts.get(S.HALF_DAY, 0),
+        "on_leave": counts.get(S.LEAVE, 0),
+        "leave_taken_this_year": float(leave_taken),
+        "leave_remaining": max(ANNUAL_LEAVE_DAYS - float(leave_taken), 0),
+        "remarks_this_month": remarks,
+    }
+
+
+def check_in_status(school, staff, today):
+    row = StaffAttendance.objects.filter(school=school, staff=staff, attendance_date=today).first()
+    return {
+        "checked_in": bool(row and row.check_in),
+        "check_in_time": hhmm(row.check_in) if row else None,
+        "checked_out": bool(row and row.check_out),
+        "check_out_time": hhmm(row.check_out) if row else None,
+        "status": row.status if row else None,
+    }
+
+
+
+class TeacherDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        school = request.school
+        user_id = str(request.user.id)
+
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        staff = Staff.objects.filter(
+            user=request.user, school=school, status=Staff.Status.ACTIVE,
+        ).first()
+        if staff is None:
+            return CustomResponse.errorResponse(
+                description="Active staff record not found for this user.", status=403,
+            )
+
+        now = timezone.now().astimezone(SCHOOL_TIME_ZONE)
+        today = now.date()
+        if request.query_params.get("date"):
+            today = parse_date(request.query_params["date"]) or today
+
+        application_logger.info(
+            "teacher_dashboard_started",
+            user_id=user_id, school_id=str(school.id), staff_id=str(staff.id), date=str(today),
+        )
+
+        try:
+            entries, is_holiday = get_today_entries(school, staff, today)
+            schedule = build_schedule(school, entries, today, now)
+
+            # all periods this teacher has in any day (for marks / events scope)
+            entries_all = list(
+                TimetableEntry.objects
+                .filter(
+                    timetable__school=school,
+                    timetable__status=Timetable.Status.ACTIVE,
+                    teacher=staff,
+                    status=TimetableEntry.Status.ACTIVE,
+                )
+                .only("grade_id", "section_id", "subject_id")
+            )
+            grade_ids = {e.grade_id for e in entries_all}
+            section_ids = {e.section_id for e in entries_all}
+            class_teacher_section_ids = set(
+                Section.objects.filter(class_teacher=staff).values_list("id", flat=True)
+            )
+
+            main_subject = (
+                TimetableEntry.objects
+                .filter(id__in=[e.id for e in entries_all])
+                .values("subject__name")
+                .annotate(n=Count("id"))
+                .order_by("-n")
+                .first()
+            )
+
+            hw_card = homework_card(school, staff)
+            due = marks_due(school, staff, entries_all, today)
+            msg_card, recent = messages(school, staff)
+
+            completed = sum(1 for p in schedule if p["status"] == "COMPLETED")
+            ongoing = sum(1 for p in schedule if p["status"] == "ONGOING")
+
+            data = {
+                "date": str(today),
+                "teacher": {
+                    "id": str(staff.id),
+                    "name": staff.name,
+                    "photo_url": staff.profile_image,
+                    "designation": (
+                        f"{main_subject['subject__name']} teacher"
+                        if main_subject else staff.get_staff_type_display()
+                    ),
+                    "is_class_teacher": bool(class_teacher_section_ids),
+                },
+                "header": {
+                    "greeting": f"{greeting(now)}, {staff.name.split(' ')[0]}",
+                    "is_holiday": is_holiday,
+                    "classes_today": len(schedule),
+                    "completed": completed,
+                    "ongoing": ongoing,
+                    "check_in": check_in_status(school, staff, today),
+                },
+                "cards": {
+                    "attendance_to_take": attendance_card(schedule),
+                    "homework_to_review": hw_card,
+                    "marks_due": marks_card(due, today),
+                    "unread_messages": msg_card,
+                },
+                "school_updates": {
+                    "upcoming_events": upcoming_events(school, grade_ids, section_ids, today),
+                    "calendar_video": calendar_video(today),
+                    "teacher_tips": teacher_tips(today),
+                },
+                "today_schedule": schedule,
+                "priority_alerts": priority_alerts(
+                    school, staff, class_teacher_section_ids, due, hw_card, today,
+                ),
+                "marks_due": due,
+                "recent_messages": recent,
+                "homework_completion": homework_completion(school, staff, today),
+                "my_month": my_month(school, staff, today),
+            }
+
+        except Exception as e:
+            application_logger.exception(
+                "teacher_dashboard_failed",
+                user_id=user_id, school_id=str(school.id), staff_id=str(staff.id), error=str(e),
+            )
+            return CustomResponse.errorResponse(
+                description="Failed to load teacher dashboard.", status=500,
+            )
+
+        application_logger.info(
+            "teacher_dashboard_fetched",
+            user_id=user_id,
+            school_id=str(school.id),
+            staff_id=str(staff.id),
+            classes_today=len(schedule),
+        )
+        return CustomResponse.successResponse(
+            data=data,
+            description="Teacher dashboard fetched successfully.",
+        )
