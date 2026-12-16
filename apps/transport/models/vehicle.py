@@ -696,6 +696,8 @@ class StudentTransport(AuditModel):
             models.Index(fields=["drop_stop"]),
             models.Index(fields=["transport_fee_rule"]),
             models.Index(fields=["status"]),
+            models.Index(fields=["pickup_schedule"]),
+            models.Index(fields=["drop_schedule"]),
         ]
 
     def __str__(self):
@@ -841,14 +843,14 @@ class Trip(AuditModel):
         db_table = "transport_trips"
 
         constraints = [
-            models.UniqueConstraint(
-                fields=[
-                    "vehicle_assignment",
-                    "trip_date",
-                    "shift",
-                ],
-                name="unique_vehicle_assignment_trip",
-            ),
+            # models.UniqueConstraint(
+            #     fields=[
+            #         "vehicle_assignment",
+            #         "trip_date",
+            #         "shift",
+            #     ],
+            #     name="unique_vehicle_assignment_trip",
+            # ),
             models.UniqueConstraint(
                 fields=["schedule", "trip_date"],
                 condition=Q(schedule__isnull=False, is_deleted=False),
@@ -869,6 +871,7 @@ class Trip(AuditModel):
             models.Index(fields=["status"]),
             models.Index(fields=["schedule"]),
             models.Index(fields=["driver"]),
+
         ]
 
         ordering = ["-trip_date", "scheduled_start_time"]
