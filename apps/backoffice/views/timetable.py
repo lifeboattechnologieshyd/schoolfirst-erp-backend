@@ -3614,6 +3614,7 @@ class BulkUploadTimetableAPIView(APIView):
 
             period_created_count = 0
             period_existing_count = 0
+            period_linked_count = 0
 
             success_count = 0
             updated_count = 0
@@ -3630,25 +3631,35 @@ class BulkUploadTimetableAPIView(APIView):
                 periods = {}
 
                 # ----------------------------------------------
-                # CREATE / GET PERIODS
+                # CREATE / GET PERIODS  (for THIS grade)
+                #   - same number + same time  -> reuse; link this grade
+                #   - same number, other time  -> error
+                #   - new number               -> create ONLY for this grade
                 # ----------------------------------------------
 
                 for period_number, data in period_data.items():
 
-                    period = TimetablePeriod.objects.filter(
-                        school=school,
-                        period_number=period_number,
-                    ).first()
+                    period = (
+                        TimetablePeriod.objects
+                        .prefetch_related("grades")
+                        .filter(
+                            school=school,
+                            period_number=period_number,
+                        )
+                        .first()
+                    )
 
                     if period:
 
                         if (
-                            period.start_time != data["start_time"]
-                            or period.end_time != data["end_time"]
+                                period.start_time != data["start_time"]
+                                or period.end_time != data["end_time"]
                         ):
                             raise ValueError(
-                                f"Period '{period_number}' already "
-                                "exists with a different time."
+                                f"Period '{period_number}' already exists "
+                                f"({period.start_time:%H:%M}-{period.end_time:%H:%M}) "
+                                "with a different time. Use a new period number "
+                                f"for {grade.name}'s timing."
                             )
 
                         if period.is_break != data["is_break"]:
@@ -3656,6 +3667,13 @@ class BulkUploadTimetableAPIView(APIView):
                                 f"Period '{period_number}' already "
                                 "exists with a different Is Break value."
                             )
+
+                        period_grade_ids = {g.id for g in period.grades.all()}
+
+                        # limited to other grades -> add this grade too
+                        if period_grade_ids and grade.id not in period_grade_ids:
+                            period.grades.add(grade)
+                            period_linked_count += 1
 
                         periods[period_number] = period
                         period_existing_count += 1
@@ -3670,9 +3688,42 @@ class BulkUploadTimetableAPIView(APIView):
                             end_time=data["end_time"],
                             is_break=data["is_break"],
                         )
+                        # new period from a grade's sheet = only that grade
+                        period.grades.set([grade])
 
                         periods[period_number] = period
                         period_created_count += 1
+
+                        # ----------------------------------------------
+                        # NO CLASH WITH OTHER PERIODS OF THIS GRADE
+                        # (periods outside this sheet that this grade also uses)
+                        # ----------------------------------------------
+
+                        sheet_period_ids = {p.id for p in periods.values()}
+
+                        for period in periods.values():
+                            others = (
+                                TimetablePeriod.objects
+                                .filter(
+                                    school=school,
+                                    status=TimetablePeriod.Status.ACTIVE,
+                                    start_time__lt=period.end_time,
+                                    end_time__gt=period.start_time,
+                                )
+                                .exclude(id__in=sheet_period_ids)
+                                .prefetch_related("grades")
+                            )
+                            for other in others:
+                                other_grade_ids = {g.id for g in other.grades.all()}
+                                if not other_grade_ids or grade.id in other_grade_ids:
+                                    raise ValueError(
+                                        f"Period '{period.name}' "
+                                        f"({period.start_time:%H:%M}-{period.end_time:%H:%M}) "
+                                        f"overlaps with '{other.name}' "
+                                        f"({other.start_time:%H:%M}-{other.end_time:%H:%M}) "
+                                        f"for {grade.name}. Limit '{other.name}' to other "
+                                        "grades first, or fix the times."
+                                    )
 
                 # ----------------------------------------------
                 # CREATE / GET TIMETABLE
@@ -4013,9 +4064,10 @@ class BulkUploadTimetableAPIView(APIView):
                         "id": section.id,
                         "name": section.name,
                     },
-                    "periods": {
+                                        "periods": {
                         "created": period_created_count,
                         "existing": period_existing_count,
+                        "linked_to_grade": period_linked_count,
                         "total": (
                             period_created_count
                             + period_existing_count
