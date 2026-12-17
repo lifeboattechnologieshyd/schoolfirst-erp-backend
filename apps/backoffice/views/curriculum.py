@@ -22,7 +22,7 @@ from shared.utils.logger import application_logger
 import logging
 
 from django.db import transaction
-from django.db.models import Q, Max
+from django.db.models import Q, Max, Count, Prefetch
 from django.shortcuts import get_object_or_404
 
 from rest_framework.views import APIView
@@ -94,10 +94,17 @@ class CurriculumListAPIView(APIView):
             grade_id = request.query_params.get("grade_id")
             search = request.query_params.get("search")
 
+            # grades already sorted, fetched in ONE query for all curriculums
+            active_grades = Grades.objects.filter(
+                is_active=True,
+            ).order_by("sort_order", "name")
+
             queryset = Curriculum.objects.filter(
                 is_active=True,
                 is_deleted=False
-            ).prefetch_related("grades").order_by("serial_number")
+            ).prefetch_related(
+                Prefetch("grades", queryset=active_grades, to_attr="active_grades")
+            ).order_by("serial_number")
 
             if grade_id:
                 queryset = queryset.filter(
@@ -111,16 +118,58 @@ class CurriculumListAPIView(APIView):
                     Q(description__icontains=search)
                 )
 
+            curriculum_ids = [obj.id for obj in queryset]
+
+            # ---------- subject count per (curriculum, grade) : 1 query ----------
+            subjects = CurriculumSubject.objects.filter(
+                curriculum_id__in=curriculum_ids,
+                is_deleted=False,
+                is_active=True,
+            )
+            if grade_id:
+                subjects = subjects.filter(grade_id=grade_id)
+
+            subject_counts = {}
+            for row in subjects.values("curriculum_id", "grade_id").annotate(n=Count("id")):
+                subject_counts[(row["curriculum_id"], row["grade_id"])] = row["n"]
+
+            # ---------- lesson count per (curriculum, grade) : 1 query ----------
+            lessons = CurriculumLesson.objects.filter(
+                subject__curriculum_id__in=curriculum_ids,
+                subject__is_deleted=False,
+                subject__is_active=True,
+                is_deleted=False,
+                is_active=True,
+            )
+            if grade_id:
+                lessons = lessons.filter(subject__grade_id=grade_id)
+
+            lesson_counts = {}
+            for row in lessons.values("subject__curriculum_id", "subject__grade_id").annotate(n=Count("id")):
+                lesson_counts[(row["subject__curriculum_id"], row["subject__grade_id"])] = row["n"]
+
             data = []
 
             for obj in queryset:
                 grade_data = []
+                total_subjects = 0
+                total_lessons = 0
 
-                for grade in obj.grades.filter(is_active=True):
+                for grade in obj.active_grades:          # already sorted by sort_order
+                    if grade_id and str(grade.id) != str(grade_id):
+                        continue
+
+                    g_subjects = subject_counts.get((obj.id, grade.id), 0)
+                    g_lessons = lesson_counts.get((obj.id, grade.id), 0)
+                    total_subjects += g_subjects
+                    total_lessons += g_lessons
+
                     grade_data.append({
                         "id": str(grade.id),
                         "name": grade.name,
-                        "sort_order": grade.sort_order
+                        "sort_order": grade.sort_order,
+                        "subject_count": g_subjects,
+                        "lesson_count": g_lessons,
                     })
 
                 data.append({
@@ -128,6 +177,8 @@ class CurriculumListAPIView(APIView):
                     "title": obj.title,
                     "description": obj.description,
                     "grades": grade_data,
+                    "subject_count": total_subjects,
+                    "lesson_count": total_lessons,
                     "thumbnail_image": obj.thumbnail_image,
                     "serial_number": obj.serial_number,
                     "is_active": obj.is_active,
@@ -147,7 +198,6 @@ class CurriculumListAPIView(APIView):
             return CustomResponse.errorResponse(
                 description="Unable to fetch curriculums."
             )
-
 
 class CurriculumCreateAPIView(APIView):
 
