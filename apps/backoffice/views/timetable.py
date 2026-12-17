@@ -3645,22 +3645,13 @@ class BulkUploadTimetableAPIView(APIView):
                         .filter(
                             school=school,
                             period_number=period_number,
+                            start_time=data["start_time"],
+                            end_time=data["end_time"],
                         )
                         .first()
                     )
 
                     if period:
-
-                        if (
-                                period.start_time != data["start_time"]
-                                or period.end_time != data["end_time"]
-                        ):
-                            raise ValueError(
-                                f"Period '{period_number}' already exists "
-                                f"({period.start_time:%H:%M}-{period.end_time:%H:%M}) "
-                                "with a different time. Use a new period number "
-                                f"for {grade.name}'s timing."
-                            )
 
                         if period.is_break != data["is_break"]:
                             raise ValueError(

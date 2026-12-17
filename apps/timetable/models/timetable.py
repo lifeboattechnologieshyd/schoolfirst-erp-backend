@@ -135,15 +135,11 @@ class TimetablePeriod(AuditModel):
             models.Index(fields=["school", "period_number"]),
         ]
 
-        constraints = [
-            models.UniqueConstraint(
-                fields=[
-                    "school",
-                    "period_number",
-                ],
-                name="unique_school_period_number",
-            ),
-        ]
+        models.UniqueConstraint(
+            fields=["school", "period_number", "start_time", "end_time"],
+            condition=models.Q(is_deleted=False),
+            name="unique_school_period_number_time",
+        ),
 
     def __str__(self):
         return self.name
