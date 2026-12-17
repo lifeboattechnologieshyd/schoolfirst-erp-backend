@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "b5a824af-05cf-447f-8066-c63564edcecc",
+    "_postman_id": "407547bd-9889-4b4c-9c49-233f972b7366",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -18499,7 +18499,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Sample name\",\n  \"period_number\": 1,\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_break\": false\n}",
+              "raw": "{\n  \"name\": \"Sample name\",\n  \"period_number\": 1,\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_break\": false,\n  \"grade_ids\": [\n    \"{{gradeId}}\"\n  ]\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -18545,6 +18545,11 @@
                   "key": "search",
                   "value": "Sample search",
                   "disabled": true
+                },
+                {
+                  "key": "grade_id",
+                  "value": "{{gradeId}}",
+                  "disabled": true
                 }
               ]
             },
@@ -18587,7 +18592,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Sample name\",\n  \"period_number\": 1,\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_break\": false,\n  \"status\": \"ACTIVE\"\n}",
+              "raw": "{\n  \"name\": \"Sample name\",\n  \"period_number\": 1,\n  \"start_time\": \"09:00\",\n  \"end_time\": \"09:00\",\n  \"is_break\": false,\n  \"status\": \"ACTIVE\",\n  \"grade_ids\": [\n    \"{{gradeId}}\"\n  ]\n}",
               "options": {
                 "raw": {
                   "language": "json"

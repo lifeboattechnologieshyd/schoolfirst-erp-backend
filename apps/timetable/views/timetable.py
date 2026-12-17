@@ -218,6 +218,8 @@ def period_data(period):
     if period is None:
         return None
 
+    grades = list(period.grades.all())
+
     return {
         "id": str(period.id),
         "name": period.name,
@@ -225,8 +227,9 @@ def period_data(period):
         "start_time": period.start_time.strftime("%H:%M") if period.start_time else None,
         "end_time": period.end_time.strftime("%H:%M") if period.end_time else None,
         "is_break": period.is_break,
+        "grades": [{"id": str(g.id), "name": g.name} for g in grades],
+        "applies_to_all_grades": not grades,
     }
-
 
 def term_data(term):
     if term is None:
@@ -405,8 +408,11 @@ class TimetableAPIView(APIView):
                     "subject",
                     "teacher",
                     "period",
+                ).prefetch_related(
+                    "period__grades",
                 ).order_by(
                     "day_of_week",
+                    "period__start_time",
                     "period__period_number",
                 )
 
