@@ -86,89 +86,97 @@ class MessagingContactLISTAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        student, error_response = get_student_or_error(
-            request,
-            request.query_params.get("student_id"),
-        )
-
-        if error_response:
-            return error_response
-
         try:
-            now = get_school_now()
-            teachers = get_student_teachers(student)
-
-            search = (request.query_params.get("search") or "").strip().lower()
-
-            if search:
-                teachers = [
-                    item for item in teachers
-                    if search in item["staff"].name.lower()
-                       or search in teacher_role(item).lower()
-                       or search in item["staff"].get_staff_type_display().lower()
-                       or any(search in subject.lower() for subject in item["subjects"])
-                ]
-
-            conversations = {
-                conversation.staff_id: conversation
-                for conversation in Conversation.objects.filter(
-                    parent_user=request.user,
-                    student=student,
-                )
-            }
-
-            office_hours = None
-            data = []
-
-            for item in teachers:
-                staff = item["staff"]
-                profile = get_staff_profile(staff)
-                conversation = conversations.get(staff.id)
-
-                if item["is_class_teacher"] and office_hours is None:
-                    office_hours = format_available_hours(profile)
-
-                data.append({
-                    "staff_id": str(staff.id),
-                    "name": staff.name,
-                    "profile_image": staff.profile_image,
-                    "email": staff.email,
-                    "role": teacher_role(item),
-                    "staff_type": staff.staff_type,
-                    "subjects": item["subjects"],
-                    "is_class_teacher": item["is_class_teacher"],
-                    "class": class_label(student),
-                    "availability": get_availability(profile, now),
-                    "conversation_id": str(conversation.id) if conversation else None,
-                    "unread_count": conversation.parent_unread_count if conversation else 0,
-                    "last_message": (
-                        build_last_message(conversation, Message.SenderType.PARENT)
-                        if conversation
-                        else None
-                    ),
-                })
-
-            return CustomResponse.successResponse(
-                data={
-                    "student": {
-                        "id": str(student.id),
-                        "name": student.name,
-                        "class": class_label(student),
-                    },
-                    "office_hours": office_hours,
-                    "search": search or None,
-                    "contacts": data,
-                },
-                total=len(data),
-                description="Contacts fetched successfully.",
+            student, error_response = get_student_or_error(
+                request,
+                request.query_params.get("student_id"),
             )
 
+            if error_response:
+                return error_response
+
+            try:
+                now = get_school_now()
+                teachers = get_student_teachers(student)
+
+                search = (request.query_params.get("search") or "").strip().lower()
+
+                if search:
+                    teachers = [
+                        item for item in teachers
+                        if search in item["staff"].name.lower()
+                           or search in teacher_role(item).lower()
+                           or search in item["staff"].get_staff_type_display().lower()
+                           or any(search in subject.lower() for subject in item["subjects"])
+                    ]
+
+                conversations = {
+                    conversation.staff_id: conversation
+                    for conversation in Conversation.objects.filter(
+                        parent_user=request.user,
+                        student=student,
+                    )
+                }
+
+                office_hours = None
+                data = []
+
+                for item in teachers:
+                    staff = item["staff"]
+                    profile = get_staff_profile(staff)
+                    conversation = conversations.get(staff.id)
+
+                    if item["is_class_teacher"] and office_hours is None:
+                        office_hours = format_available_hours(profile)
+
+                    data.append({
+                        "staff_id": str(staff.id),
+                        "name": staff.name,
+                        "profile_image": staff.profile_image,
+                        "email": staff.email,
+                        "role": teacher_role(item),
+                        "staff_type": staff.staff_type,
+                        "subjects": item["subjects"],
+                        "is_class_teacher": item["is_class_teacher"],
+                        "class": class_label(student),
+                        "availability": get_availability(profile, now),
+                        "conversation_id": str(conversation.id) if conversation else None,
+                        "unread_count": conversation.parent_unread_count if conversation else 0,
+                        "last_message": (
+                            build_last_message(conversation, Message.SenderType.PARENT)
+                            if conversation
+                            else None
+                        ),
+                    })
+
+                return CustomResponse.successResponse(
+                    data={
+                        "student": {
+                            "id": str(student.id),
+                            "name": student.name,
+                            "class": class_label(student),
+                        },
+                        "office_hours": office_hours,
+                        "search": search or None,
+                        "contacts": data,
+                    },
+                    total=len(data),
+                    description="Contacts fetched successfully.",
+                )
+
+            except Exception:
+                return server_error(
+                    "messaging_contacts_failed",
+                    request,
+                    student_id=str(student.id),
+                )
         except Exception:
             return server_error(
                 "messaging_contacts_failed",
                 request,
                 student_id=str(student.id),
             )
+
 
 
 # =====================================================================
