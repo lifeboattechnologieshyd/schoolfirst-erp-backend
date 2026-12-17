@@ -85,6 +85,10 @@ class TimetablePeriod(AuditModel):
     objects = SoftDeleteManager()
     all_objects = models.Manager()
 
+    class Status(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        INACTIVE = "INACTIVE", "Inactive"
+
     id = models.UUIDField(
         primary_key=True,
         default=uuid.uuid4,
@@ -113,15 +117,18 @@ class TimetablePeriod(AuditModel):
 
     status = models.CharField(
         max_length=20,
-        choices=[
-            ("ACTIVE", "Active"),
-            ("INACTIVE", "Inactive"),
-        ],
-        default="ACTIVE",
+        choices=Status.choices,
+        default=Status.ACTIVE,
+    )
+    grades = models.ManyToManyField(
+        Grade,
+        blank=True,
+        related_name="timetable_periods",
+        help_text="Leave empty for all grades. Set e.g. [PP1] for a PP1-only period.",
     )
 
     class Meta:
-        ordering = ["period_number"]
+        ordering = ["start_time","period_number"]
 
         indexes = [
             models.Index(fields=["school"]),

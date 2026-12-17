@@ -41,6 +41,65 @@ from shared.permissions import HasPermission
 from shared.utils.logger import application_logger
 
 
+from apps.school.models.school import Grade   # add to imports if missing
+
+
+def parse_grade_ids(school, raw):
+    """
+    raw: list of grade ids, or None / [] for all grades.
+    Returns (grade_list, error).
+    """
+    if raw in (None, "", []):
+        return [], None
+    if not isinstance(raw, list):
+        return None, "grade_ids must be a list."
+    grades = list(Grade.objects.filter(id__in=raw, school=school))
+    if len(grades) != len(set(map(str, raw))):
+        return None, "One or more grade_ids are invalid for this school."
+    return grades, None
+
+
+def find_overlapping_period(school, start_time, end_time, grade_ids, exclude_id=None):
+    """
+    Two periods clash only if their times overlap AND they are used by a
+    common grade. A period with no grades is used by every grade.
+    """
+    candidates = (
+        TimetablePeriod.objects
+        .filter(
+            school=school,
+            status=TimetablePeriod.Status.ACTIVE,
+            start_time__lt=end_time,
+            end_time__gt=start_time,
+        )
+        .prefetch_related("grades")
+    )
+    if exclude_id:
+        candidates = candidates.exclude(id=exclude_id)
+
+    new_grades = set(grade_ids)
+    for period in candidates:
+        other_grades = {g.id for g in period.grades.all()}
+        if not new_grades or not other_grades or (new_grades & other_grades):
+            return period
+    return None
+
+
+def period_to_dict(period):
+    grades = list(period.grades.all())
+    return {
+        "id": period.id,
+        "name": period.name,
+        "period_number": period.period_number,
+        "start_time": period.start_time,
+        "end_time": period.end_time,
+        "is_break": period.is_break,
+        "status": period.status,
+        "grades": [{"id": str(g.id), "name": g.name} for g in grades],
+        "applies_to_all_grades": not grades,
+    }
+
+
 class TimetableTermCreateAPIView(APIView):
     permission_classes = [
         IsAuthenticated,
@@ -636,6 +695,10 @@ class TimetablePeriodCreateAPIView(APIView):
             end_time = request.data.get("end_time")
             is_break = request.data.get("is_break", False)
 
+            grades, error = parse_grade_ids(school, request.data.get("grade_ids"))
+            if error:
+                return CustomResponse.errorResponse(description=error)
+
             # ---------------------------------
             # Required fields
             # ---------------------------------
@@ -704,21 +767,15 @@ class TimetablePeriodCreateAPIView(APIView):
             # Overlapping period
             # ---------------------------------
 
-            overlapping_period = (
-                TimetablePeriod.objects
-                .filter(
-                    school=school,
-                    start_time__lt=end_time,
-                    end_time__gt=start_time,
-                )
-                .exists()
+            clash = find_overlapping_period(
+                school, start_time, end_time, [g.id for g in grades],
             )
-
-            if overlapping_period:
+            if clash:
                 return CustomResponse.errorResponse(
                     description=(
-                        "This period overlaps with an "
-                        "existing period."
+                        f"This period overlaps with '{clash.name}' "
+                        f"({clash.start_time:%H:%M}-{clash.end_time:%H:%M}) "
+                        f"for the same grade(s)."
                     )
                 )
 
@@ -728,6 +785,8 @@ class TimetablePeriodCreateAPIView(APIView):
 
             if not isinstance(is_break, bool):
                 is_break = str(is_break).lower() == "true"
+
+
 
             # ---------------------------------
             # Create
@@ -741,7 +800,10 @@ class TimetablePeriodCreateAPIView(APIView):
                 end_time=end_time,
                 is_break=is_break,
                 status=TimetablePeriod.Status.ACTIVE,
+
             )
+            if grades:
+                period.grades.set(grades)
 
             application_logger.info(
                 "timetable_period_created",
@@ -792,13 +854,15 @@ class TimetablePeriodListAPIView(APIView):
             status = request.query_params.get("status")
             is_break = request.query_params.get("is_break")
             search = request.query_params.get("search")
+            grade_id = request.query_params.get("grade_id")
 
             queryset = (
                 TimetablePeriod.objects
                 .filter(
                     school=school
                 )
-                .order_by("period_number")
+                .prefetch_related("grades")
+                .order_by("start_time", "period_number")
             )
 
             # ---------------------------------
@@ -845,6 +909,10 @@ class TimetablePeriodListAPIView(APIView):
                 queryset = queryset.filter(
                     name__icontains=search.strip()
                 )
+            if grade_id:
+                queryset = queryset.filter(
+                    Q(grades__isnull=True) | Q(grades__id=grade_id)
+                ).distinct()
 
             total = queryset.count()
 
@@ -862,15 +930,7 @@ class TimetablePeriodListAPIView(APIView):
             data = []
 
             for period in page:
-                data.append({
-                    "id": period.id,
-                    "name": period.name,
-                    "period_number": period.period_number,
-                    "start_time": period.start_time,
-                    "end_time": period.end_time,
-                    "is_break": period.is_break,
-                    "status": period.status,
-                })
+                data.append(period_to_dict(period))
 
             application_logger.info(
                 "timetable_period_list_fetched",
@@ -944,6 +1004,8 @@ class TimetablePeriodUpdateAPIView(APIView):
             is_break = request.data.get("is_break")
             status = request.data.get("status")
 
+
+
             # ---------------------------------
             # Name
             # ---------------------------------
@@ -1013,31 +1075,33 @@ class TimetablePeriodUpdateAPIView(APIView):
                 return CustomResponse.errorResponse(
                     description="Start time must be before end time."
                 )
+            if "grade_ids" in request.data:
+                grades, error = parse_grade_ids(school, request.data.get("grade_ids"))
+                if error:
+                    return CustomResponse.errorResponse(description=error)
+                grade_ids = [g.id for g in grades]
+            else:
+                grades = None
+                grade_ids = list(period.grades.values_list("id", flat=True))
 
             # ---------------------------------
             # Overlapping period
             # ---------------------------------
 
-            overlapping_period = (
-                TimetablePeriod.objects
-                .filter(
-                    school=school,
-                    start_time__lt=final_end_time,
-                    end_time__gt=final_start_time,
-                )
-                .exclude(
-                    id=period.id
-                )
-                .exists()
+            clash = find_overlapping_period(
+                school, final_start_time, final_end_time, grade_ids, exclude_id=period.id,
             )
-
-            if overlapping_period:
+            if clash:
                 return CustomResponse.errorResponse(
                     description=(
-                        "This period overlaps with an "
-                        "existing period."
+                        f"This period overlaps with '{clash.name}' "
+                        f"({clash.start_time:%H:%M}-{clash.end_time:%H:%M}) "
+                        f"for the same grade(s)."
                     )
                 )
+            #     and after  period.save()  add:
+            if grades is not None:
+                period.grades.set(grades)
 
             if start_time is not None:
                 period.start_time = start_time
@@ -2387,7 +2451,7 @@ class TimetableListAPIView(APIView):
                                 "subject",
                                 "teacher",
                                 "period",
-                            )
+                            ).prefetch_related("period__grades")
                             .order_by(
                                 "day_of_week",
                                 "period__period_number",
@@ -2541,6 +2605,12 @@ class TimetableListAPIView(APIView):
                                 "is_break",
                                 False,
                             ),
+                            "grades": [
+                                {"id": str(g.id), "name": g.name}
+                                for g in entry.period.grades.all()
+                            ],
+                            "applies_to_all_grades": not entry.period.grades.all(),
+
                         },
 
                         "subject": (
@@ -2861,6 +2931,7 @@ class TimetableUpdateAPIView(APIView):
                                 f"{field} is required."
                             )
 
+
                     # --------------------------------------------------
                     # VALIDATE DAY
                     # --------------------------------------------------
@@ -2940,6 +3011,11 @@ class TimetableUpdateAPIView(APIView):
                     if not period:
                         raise ValueError(
                             "Timetable period not found."
+                        )
+                    period_grade_ids = set(period.grades.values_list("id", flat=True))
+                    if period_grade_ids and grade.id not in period_grade_ids:
+                        raise ValueError(
+                            f"Period '{period.name}' is not for grade {grade.name}."
                         )
 
                     # --------------------------------------------------
@@ -3703,6 +3779,11 @@ class BulkUploadTimetableAPIView(APIView):
                                 raise ValueError(
                                     f"Period '{period_number}' not found "
                                     "in Periods sheet."
+                                )
+                            period_grade_ids = set(period.grades.values_list("id", flat=True))
+                            if period_grade_ids and grade.id not in period_grade_ids:
+                                raise ValueError(
+                                    f"Period '{period.name}' is not for grade {grade.name}."
                                 )
 
                             # ----------------------------------
