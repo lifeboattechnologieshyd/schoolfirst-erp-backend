@@ -98,6 +98,17 @@ class MessagingContactLISTAPIView(APIView):
             now = get_school_now()
             teachers = get_student_teachers(student)
 
+            search = (request.query_params.get("search") or "").strip().lower()
+
+            if search:
+                teachers = [
+                    item for item in teachers
+                    if search in item["staff"].name.lower()
+                       or search in teacher_role(item).lower()
+                       or search in item["staff"].get_staff_type_display().lower()
+                       or any(search in subject.lower() for subject in item["subjects"])
+                ]
+
             conversations = {
                 conversation.staff_id: conversation
                 for conversation in Conversation.objects.filter(
@@ -123,6 +134,7 @@ class MessagingContactLISTAPIView(APIView):
                     "profile_image": staff.profile_image,
                     "email": staff.email,
                     "role": teacher_role(item),
+                    "staff_type": staff.staff_type,
                     "subjects": item["subjects"],
                     "is_class_teacher": item["is_class_teacher"],
                     "class": class_label(student),
@@ -144,6 +156,7 @@ class MessagingContactLISTAPIView(APIView):
                         "class": class_label(student),
                     },
                     "office_hours": office_hours,
+                    "search": search or None,
                     "contacts": data,
                 },
                 total=len(data),
