@@ -159,7 +159,6 @@ def get_student_teachers(student):
 
     staff_qs = Staff.objects.filter(
         school_id=student.school_id,
-        staff_type=Staff.StaffType.TEACHER,
         status=Staff.Status.ACTIVE,
     ).select_related(
         "chat_profile",
@@ -211,13 +210,24 @@ def get_student_teachers(student):
         for staff in staff_qs
     ]
 
-    result.sort(key=lambda item: (not item["is_class_teacher"], item["staff"].name))
+    # class teacher -> teachers of this class -> other teachers -> other staff
+    result.sort(key=lambda item: (
+        not item["is_class_teacher"],
+        not item["subjects"],
+        item["staff"].staff_type != Staff.StaffType.TEACHER,
+        item["staff"].name,
+    ))
 
     return result
 
 def teacher_role(item):
+    staff = item["staff"]
+
     if item["is_class_teacher"]:
         return "Class Teacher"
+
+    if staff.staff_type != Staff.StaffType.TEACHER:
+        return staff.get_staff_type_display()        # Principal, Admin, Driver, Bus Attendant
 
     if item["subjects"]:
         return f"{item['subjects'][0]} Teacher"
