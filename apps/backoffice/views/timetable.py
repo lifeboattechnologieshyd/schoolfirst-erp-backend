@@ -3163,862 +3163,507 @@ class TimetableDeleteAPIView(APIView):
 
 
 
-
-
-
 class BulkUploadTimetableAPIView(APIView):
+    """
+    POST backoffice/timetable/bulk/upload
+        ?academic_year_id=&grade_id=&section_id=&term_id=
+        form-data: file (.xlsx with "Periods" and "Timetable" sheets)
+
+    The Periods sheet = the day of THIS grade.
+      * same number + same time as an existing period -> reuse it (link this grade)
+      * otherwise -> create a new period ONLY for this grade
+      * other periods that overlap this grade's day stop applying to this grade,
+        and this grade's old entries on them are set INACTIVE
+    Everything runs in one transaction: a sheet-level error changes nothing.
+    """
 
     permission_classes = [IsAuthenticated, HasPermission]
     required_permission = "timetable.bulk_upload"
     parser_classes = [MultiPartParser]
 
-    # --------------------------------------------------------------
-    # TIME PARSER
-    # --------------------------------------------------------------
+    REQUIRED_PERIOD_HEADERS = ["Name", "Period Number", "Start Time", "End Time", "Is Break"]
+    REQUIRED_TIMETABLE_HEADERS = ["Day", "Period", "Subject", "Teacher", "Notes"]
+
+    # ==============================================================
+    # PARSERS
+    # ==============================================================
 
     @staticmethod
     def parse_time(value):
-
         if value in [None, ""]:
             raise ValueError("Time is required.")
-
         if isinstance(value, time):
             return value
-
         if isinstance(value, datetime):
             return value.time()
 
         value = str(value).strip()
-
-        for time_format in (
-            "%H:%M",
-            "%H:%M:%S",
-            "%I:%M %p",
-            "%I:%M:%S %p",
-        ):
+        for time_format in ("%H:%M", "%H:%M:%S", "%I:%M %p", "%I:%M:%S %p"):
             try:
-                return datetime.strptime(
-                    value,
-                    time_format,
-                ).time()
+                return datetime.strptime(value, time_format).time()
             except ValueError:
                 continue
-
-        raise ValueError(
-            f"Invalid time '{value}'. Use HH:MM format."
-        )
-
-    # --------------------------------------------------------------
-    # BOOLEAN PARSER
-    # --------------------------------------------------------------
+        raise ValueError(f"Invalid time '{value}'. Use HH:MM format.")
 
     @staticmethod
     def parse_boolean(value):
-
         if value in [None, ""]:
             return False
-
         if isinstance(value, bool):
             return value
-
         value = str(value).strip().lower()
-
         if value in ("yes", "true", "1", "y"):
             return True
-
         if value in ("no", "false", "0", "n"):
             return False
-
-        raise ValueError(
-            f"Invalid Is Break value '{value}'. Use Yes or No."
-        )
-
-    # --------------------------------------------------------------
-    # PERIOD NUMBER PARSER
-    # --------------------------------------------------------------
+        raise ValueError(f"Invalid Is Break value '{value}'. Use Yes or No.")
 
     @staticmethod
     def parse_period_number(value):
-
         if value in [None, ""]:
             raise ValueError("Period Number is required.")
-
         try:
             period_number = int(float(value))
         except (ValueError, TypeError):
-            raise ValueError(
-                f"Invalid period number '{value}'."
-            )
-
+            raise ValueError(f"Invalid period number '{value}'.")
         if period_number <= 0:
-            raise ValueError(
-                "Period Number must be greater than 0."
-            )
-
+            raise ValueError("Period Number must be greater than 0.")
         return period_number
 
-    # --------------------------------------------------------------
-    # POST
-    # --------------------------------------------------------------
+    @staticmethod
+    def read_headers(sheet):
+        return [
+            str(cell.value).strip() if cell.value is not None else ""
+            for cell in sheet[1]
+        ]
 
-    def post(self, request):
+    @staticmethod
+    def is_empty(row):
+        return not any(value not in [None, ""] for value in row)
 
-        try:
+    # ==============================================================
+    # STEP 1: READ + VALIDATE PERIODS SHEET (no DB writes)
+    # ==============================================================
 
-            school = request.school
+    def read_period_sheet(self, sheet):
+        headers = self.read_headers(sheet)
+        for header in self.REQUIRED_PERIOD_HEADERS:
+            if header not in headers:
+                raise ValueError(f"{header} column is missing in Periods sheet.")
 
-            application_logger.info(
-                "timetable_bulk_upload_started",
-                extra={
-                    "performed_by": str(request.user.id),
-                    "school_id": str(school.id) if school else None,
-                },
-            )
+        period_data = {}
 
-            # ------------------------------------------------------
-            # SCHOOL VALIDATION
-            # ------------------------------------------------------
+        for row_number, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2):
+            if self.is_empty(row):
+                continue
+            try:
+                data = dict(zip(headers, row))
 
-            if not school:
-                return CustomResponse.errorResponse(
-                    description="School not found."
+                name = str(data.get("Name") or "").strip()
+                if not name:
+                    raise ValueError("Name is required.")
+
+                period_number = self.parse_period_number(data.get("Period Number"))
+                start_time = self.parse_time(data.get("Start Time"))
+                end_time = self.parse_time(data.get("End Time"))
+
+                if start_time >= end_time:
+                    raise ValueError("Start Time must be less than End Time.")
+
+                if period_number in period_data:
+                    raise ValueError(f"Duplicate period number '{period_number}'.")
+
+                period_data[period_number] = {
+                    "name": name,
+                    "period_number": period_number,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "is_break": self.parse_boolean(data.get("Is Break")),
+                }
+            except ValueError as exc:
+                raise ValueError(f"Periods sheet row {row_number}: {exc}")
+
+        if not period_data:
+            raise ValueError("Periods sheet must contain at least one period.")
+
+        # no overlap inside the sheet
+        ordered = sorted(period_data.values(), key=lambda p: p["start_time"])
+        for current, nxt in zip(ordered, ordered[1:]):
+            if current["end_time"] > nxt["start_time"]:
+                raise ValueError(
+                    f"Periods overlap: Period {current['period_number']} "
+                    f"and Period {nxt['period_number']}."
                 )
 
-            # ------------------------------------------------------
-            # GET PARAMETERS
-            # ------------------------------------------------------
+        return period_data
 
-            academic_year_id = request.query_params.get(
-                "academic_year_id"
+    # ==============================================================
+    # STEP 2: CREATE / REUSE PERIODS FOR THIS GRADE
+    # ==============================================================
+
+    def sync_periods(self, school, grade, period_data):
+        periods = {}
+        counts = {"created": 0, "existing": 0, "linked_to_grade": 0}
+
+        for period_number, data in period_data.items():
+            period = (
+                TimetablePeriod.objects
+                .prefetch_related("grades")
+                .filter(
+                    school=school,
+                    period_number=period_number,
+                    start_time=data["start_time"],
+                    end_time=data["end_time"],
+                )
+                .first()
             )
-            grade_id = request.query_params.get("grade_id")
-            section_id = request.query_params.get("section_id")
-            term_id = request.query_params.get("term_id")
 
-            required_params = {
-                "academic_year_id": academic_year_id,
-                "grade_id": grade_id,
-                "section_id": section_id,
-                "term_id": term_id,
-            }
-
-            for field, value in required_params.items():
-
-                if not value:
-                    return CustomResponse.errorResponse(
-                        description=f"{field} is required."
+            if period:
+                if period.is_break != data["is_break"]:
+                    raise ValueError(
+                        f"Period '{period_number}' "
+                        f"({data['start_time']:%H:%M}-{data['end_time']:%H:%M}) "
+                        "already exists with a different Is Break value."
                     )
 
-            # ------------------------------------------------------
-            # UUID VALIDATION
-            # ------------------------------------------------------
+                if period.status != TimetablePeriod.Status.ACTIVE:
+                    period.status = TimetablePeriod.Status.ACTIVE
+                    period.save(update_fields=["status", "updated_at"])
 
+                period_grade_ids = {g.id for g in period.grades.all()}
+                if period_grade_ids and grade.id not in period_grade_ids:
+                    period.grades.add(grade)
+                    counts["linked_to_grade"] += 1
+
+                counts["existing"] += 1
+
+            else:
+                period = TimetablePeriod.objects.create(
+                    school=school,
+                    name=data["name"],
+                    period_number=period_number,
+                    start_time=data["start_time"],
+                    end_time=data["end_time"],
+                    is_break=data["is_break"],
+                    status=TimetablePeriod.Status.ACTIVE,
+                )
+                period.grades.set([grade])        # new from a grade sheet = only this grade
+                counts["created"] += 1
+
+            periods[period_number] = period
+
+        return periods, counts
+
+    # ==============================================================
+    # STEP 3: OTHER PERIODS OVERLAPPING THIS GRADE'S DAY
+    #         stop applying to this grade
+    # ==============================================================
+
+    def detach_overlapping_periods(self, school, grade, periods):
+        sheet_period_ids = {p.id for p in periods.values()}
+        detached = {}
+
+        for sheet_period in periods.values():
+            others = (
+                TimetablePeriod.objects
+                .filter(
+                    school=school,
+                    status=TimetablePeriod.Status.ACTIVE,
+                    start_time__lt=sheet_period.end_time,
+                    end_time__gt=sheet_period.start_time,
+                )
+                .exclude(id__in=sheet_period_ids)
+                .exclude(id__in=list(detached.keys()))
+                .prefetch_related("grades")
+            )
+
+            for other in others:
+                other_grade_ids = {g.id for g in other.grades.all()}
+
+                if other_grade_ids and grade.id not in other_grade_ids:
+                    continue                                    # other grades only
+
+                if not other_grade_ids:
+                    # was ALL grades -> all grades except this one
+                    other.grades.set(
+                        Grade.objects
+                        .filter(school=school, status=Grade.Status.ACTIVE)
+                        .exclude(id=grade.id)
+                    )
+                elif other_grade_ids == {grade.id}:
+                    # was only this grade -> replaced by the sheet
+                    other.status = TimetablePeriod.Status.INACTIVE
+                    other.save(update_fields=["status", "updated_at"])
+                else:
+                    other.grades.remove(grade)
+
+                detached[other.id] = other
+
+        return detached
+
+    # ==============================================================
+    # STEP 4: TIMETABLE ROWS
+    # ==============================================================
+
+    def import_rows(self, request, school, grade, section, timetable, periods, sheet, file_name):
+        headers = self.read_headers(sheet)
+        result = {"created": 0, "updated": 0, "failed": 0, "errors": [], "working_days": set()}
+
+        subjects = {}       # name.lower() -> Subject   (cache)
+        teachers = {}       # name.lower() -> Staff     (cache)
+
+        for row_number, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2):
+            if self.is_empty(row):
+                continue
+
+            data = dict(zip(headers, row))
             try:
+                with transaction.atomic():
+                    day_of_week = str(data.get("Day") or "").strip().upper()
+                    period_value = data.get("Period")
+                    subject_name = str(data.get("Subject") or "").strip()
+                    teacher_name = str(data.get("Teacher") or "").strip()
+                    notes = data.get("Notes")
 
-                academic_year_uuid = uuid.UUID(
-                    str(academic_year_id)
-                )
-                grade_uuid = uuid.UUID(str(grade_id))
-                section_uuid = uuid.UUID(str(section_id))
-                term_uuid = uuid.UUID(str(term_id))
+                    if not day_of_week:
+                        raise ValueError("Day is required.")
+                    if day_of_week not in TimetableEntry.DayOfWeek.values:
+                        raise ValueError(f"Invalid day '{day_of_week}'.")
 
-            except (ValueError, TypeError, AttributeError):
+                    if period_value in [None, ""]:
+                        raise ValueError("Period is required.")
+                    try:
+                        period_number = int(float(period_value))
+                    except (ValueError, TypeError):
+                        raise ValueError(f"Invalid period '{period_value}'.")
 
-                return CustomResponse.errorResponse(
-                    description="Invalid UUID parameter."
-                )
+                    period = periods.get(period_number)
+                    if not period:
+                        raise ValueError(f"Period '{period_number}' not found in Periods sheet.")
+                    if period.is_break:
+                        raise ValueError(
+                            f"Period '{period_number}' is a break period. "
+                            "Do not add it to the Timetable sheet."
+                        )
 
-            # ------------------------------------------------------
-            # ACADEMIC YEAR
-            # ------------------------------------------------------
+                    if not subject_name:
+                        raise ValueError("Subject is required.")
+                    key = subject_name.lower()
+                    if key not in subjects:
+                        subjects[key] = Subject.objects.filter(
+                            school=school, name__iexact=subject_name,
+                        ).first()
+                    subject = subjects[key]
+                    if not subject:
+                        raise ValueError(f"Subject '{subject_name}' not found.")
 
-            academic_year = AcademicYear.objects.filter(
-                id=academic_year_uuid,
-                school=school,
-            ).first()
+                    if not teacher_name:
+                        raise ValueError("Teacher is required.")
+                    key = teacher_name.lower()
+                    if key not in teachers:
+                        teachers[key] = Staff.objects.filter(
+                            school=school, name__iexact=teacher_name, status=Staff.Status.ACTIVE,
+                        ).first()
+                    teacher = teachers[key]
+                    if not teacher:
+                        raise ValueError(f"Teacher '{teacher_name}' not found.")
 
-            if not academic_year:
-                return CustomResponse.errorResponse(
-                    description="Academic year not found."
-                )
+                    _, entry_created = TimetableEntry.objects.update_or_create(
+                        timetable=timetable,
+                        section=section,
+                        day_of_week=day_of_week,
+                        period=period,
+                        defaults={
+                            "grade": grade,
+                            "subject": subject,
+                            "teacher": teacher,
+                            "notes": notes,
+                            "status": TimetableEntry.Status.ACTIVE,
+                        },
+                    )
 
-            # ------------------------------------------------------
-            # GRADE
-            # ------------------------------------------------------
+                    result["working_days"].add(day_of_week)
+                    result["created" if entry_created else "updated"] += 1
 
-            grade = Grade.objects.filter(
-                id=grade_uuid,
-                school=school,
-            ).first()
-
-            if not grade:
-                return CustomResponse.errorResponse(
-                    description="Grade not found."
-                )
-
-            # ------------------------------------------------------
-            # SECTION
-            # ------------------------------------------------------
-
-            section = Section.objects.filter(
-                id=section_uuid,
-                grade=grade,
-            ).first()
-
-            if not section:
-                return CustomResponse.errorResponse(
-                    description="Section not found for the selected grade."
-                )
-
-            # ------------------------------------------------------
-            # TERM
-            # ------------------------------------------------------
-
-            term = TimetableTerm.objects.filter(
-                id=term_uuid,
-                school=school,
-            ).first()
-
-            if not term:
-                return CustomResponse.errorResponse(
-                    description="Timetable term not found."
-                )
-
-            # ------------------------------------------------------
-            # FILE VALIDATION
-            # ------------------------------------------------------
-
-            file = request.FILES.get("file")
-
-            if not file:
-                return CustomResponse.errorResponse(
-                    description="Excel file is required."
-                )
-
-            try:
-
-                workbook = load_workbook(
-                    file,
-                    data_only=True,
+            except IntegrityError as exc:
+                result["failed"] += 1
+                result["errors"].append({
+                    "row": row_number,
+                    "message": "Duplicate timetable entry or invalid timetable data.",
+                })
+                application_logger.warning(
+                    "timetable_bulk_upload_row_failed",
+                    extra={"performed_by": str(request.user.id), "school_id": str(school.id),
+                           "file_name": file_name, "row_number": row_number, "error": str(exc)},
                 )
 
             except Exception as exc:
+                result["failed"] += 1
+                result["errors"].append({"row": row_number, "message": str(exc)})
+                application_logger.warning(
+                    "timetable_bulk_upload_row_failed",
+                    extra={"performed_by": str(request.user.id), "school_id": str(school.id),
+                           "file_name": file_name, "row_number": row_number,
+                           "day": data.get("Day"), "period": data.get("Period"),
+                           "subject": data.get("Subject"), "teacher": data.get("Teacher"),
+                           "error": str(exc)},
+                )
 
+        return result
+
+    # ==============================================================
+    # STEP 5: BREAK ENTRIES FOR EVERY WORKING DAY
+    # ==============================================================
+
+    def create_break_entries(self, request, school, grade, section, timetable, periods, result):
+        break_periods = [p for p in periods.values() if p.is_break]
+
+        for day in sorted(result["working_days"]):
+            for period in break_periods:
+                try:
+                    with transaction.atomic():
+                        _, entry_created = TimetableEntry.objects.update_or_create(
+                            timetable=timetable,
+                            section=section,
+                            day_of_week=day,
+                            period=period,
+                            defaults={
+                                "grade": grade,
+                                "subject": None,
+                                "teacher": None,
+                                "notes": period.name,
+                                "status": TimetableEntry.Status.ACTIVE,
+                            },
+                        )
+                        result["created" if entry_created else "updated"] += 1
+
+                except Exception as exc:
+                    result["failed"] += 1
+                    result["errors"].append({
+                        "row": f"AUTO_BREAK_{day}_{period.period_number}",
+                        "message": str(exc),
+                    })
+                    application_logger.warning(
+                        "timetable_break_creation_failed",
+                        extra={"performed_by": str(request.user.id), "school_id": str(school.id),
+                               "day": day, "period": period.period_number, "error": str(exc)},
+                    )
+
+    # ==============================================================
+    # POST
+    # ==============================================================
+
+    def post(self, request):
+        school = request.school
+
+        try:
+            application_logger.info(
+                "timetable_bulk_upload_started",
+                extra={"performed_by": str(request.user.id),
+                       "school_id": str(school.id) if school else None},
+            )
+
+            if not school:
+                return CustomResponse.errorResponse(description="School not found.")
+
+            # ---------------- params ----------------
+            params = {
+                "academic_year_id": request.query_params.get("academic_year_id"),
+                "grade_id": request.query_params.get("grade_id"),
+                "section_id": request.query_params.get("section_id"),
+                "term_id": request.query_params.get("term_id"),
+            }
+            for field, value in params.items():
+                if not value:
+                    return CustomResponse.errorResponse(description=f"{field} is required.")
+
+            try:
+                ids = {field: uuid.UUID(str(value)) for field, value in params.items()}
+            except (ValueError, TypeError, AttributeError):
+                return CustomResponse.errorResponse(description="Invalid UUID parameter.")
+
+            academic_year = AcademicYear.objects.filter(id=ids["academic_year_id"], school=school).first()
+            if not academic_year:
+                return CustomResponse.errorResponse(description="Academic year not found.")
+
+            grade = Grade.objects.filter(id=ids["grade_id"], school=school).first()
+            if not grade:
+                return CustomResponse.errorResponse(description="Grade not found.")
+
+            section = Section.objects.filter(id=ids["section_id"], grade=grade).first()
+            if not section:
+                return CustomResponse.errorResponse(description="Section not found for the selected grade.")
+
+            term = TimetableTerm.objects.filter(id=ids["term_id"], school=school).first()
+            if not term:
+                return CustomResponse.errorResponse(description="Timetable term not found.")
+
+            # ---------------- file ----------------
+            file = request.FILES.get("file")
+            if not file:
+                return CustomResponse.errorResponse(description="Excel file is required.")
+
+            try:
+                workbook = load_workbook(file, data_only=True)
+            except Exception as exc:
                 application_logger.exception(
                     "timetable_bulk_upload_invalid_excel",
-                    extra={
-                        "performed_by": str(request.user.id),
-                        "school_id": str(school.id),
-                        "file_name": file.name,
-                        "error": str(exc),
-                    },
+                    extra={"performed_by": str(request.user.id), "school_id": str(school.id),
+                           "file_name": file.name, "error": str(exc)},
                 )
+                return CustomResponse.errorResponse(description="Invalid Excel file.")
 
-                return CustomResponse.errorResponse(
-                    description="Invalid Excel file."
-                )
-
-            # ------------------------------------------------------
-            # SHEET VALIDATION
-            # ------------------------------------------------------
-
-            if "Periods" not in workbook.sheetnames:
-                return CustomResponse.errorResponse(
-                    description="Periods sheet is required."
-                )
-
-            if "Timetable" not in workbook.sheetnames:
-                return CustomResponse.errorResponse(
-                    description="Timetable sheet is required."
-                )
+            for sheet_name in ("Periods", "Timetable"):
+                if sheet_name not in workbook.sheetnames:
+                    return CustomResponse.errorResponse(description=f"{sheet_name} sheet is required.")
 
             period_sheet = workbook["Periods"]
             timetable_sheet = workbook["Timetable"]
 
-            # ------------------------------------------------------
-            # PERIOD HEADERS
-            # ------------------------------------------------------
+            # validate both sheets BEFORE touching the DB
+            period_data = self.read_period_sheet(period_sheet)
 
-            period_headers = [
-                str(cell.value).strip()
-                if cell.value is not None else ""
-                for cell in period_sheet[1]
-            ]
-
-            required_period_headers = [
-                "Name",
-                "Period Number",
-                "Start Time",
-                "End Time",
-                "Is Break",
-            ]
-
-            for header in required_period_headers:
-
-                if header not in period_headers:
-                    return CustomResponse.errorResponse(
-                        description=(
-                            f"{header} column is missing "
-                            "in Periods sheet."
-                        )
-                    )
-
-            # ------------------------------------------------------
-            # READ PERIOD DATA
-            # ------------------------------------------------------
-
-            period_data = {}
-
-            for row_number, row in enumerate(
-                period_sheet.iter_rows(
-                    min_row=2,
-                    values_only=True,
-                ),
-                start=2,
-            ):
-
-                try:
-
-                    data = dict(zip(period_headers, row))
-
-                    if not any(
-                        value not in [None, ""]
-                        for value in row
-                    ):
-                        continue
-
-                    name = str(
-                        data.get("Name") or ""
-                    ).strip()
-
-                    if not name:
-                        raise ValueError("Name is required.")
-
-                    period_number = self.parse_period_number(
-                        data.get("Period Number")
-                    )
-
-                    start_time = self.parse_time(
-                        data.get("Start Time")
-                    )
-
-                    end_time = self.parse_time(
-                        data.get("End Time")
-                    )
-
-                    if start_time >= end_time:
-                        raise ValueError(
-                            "Start Time must be less than End Time."
-                        )
-
-                    is_break = self.parse_boolean(
-                        data.get("Is Break")
-                    )
-
-                    if period_number in period_data:
-                        raise ValueError(
-                            f"Duplicate period number '{period_number}'."
-                        )
-
-                    period_data[period_number] = {
-                        "name": name,
-                        "period_number": period_number,
-                        "start_time": start_time,
-                        "end_time": end_time,
-                        "is_break": is_break,
-                    }
-
-                except Exception as exc:
-
-                    application_logger.warning(
-                        "timetable_period_import_failed",
-                        extra={
-                            "performed_by": str(request.user.id),
-                            "school_id": str(school.id),
-                            "file_name": file.name,
-                            "row_number": row_number,
-                            "error": str(exc),
-                        },
-                    )
-
-                    return CustomResponse.errorResponse(
-                        description=(
-                            f"Periods sheet row {row_number}: {str(exc)}"
-                        )
-                    )
-
-            if not period_data:
-                return CustomResponse.errorResponse(
-                    description=(
-                        "Periods sheet must contain at least one period."
-                    )
-                )
-
-            # ------------------------------------------------------
-            # PERIOD OVERLAP VALIDATION
-            # ------------------------------------------------------
-
-            sorted_periods = sorted(
-                period_data.values(),
-                key=lambda item: item["start_time"],
-            )
-
-            for index in range(len(sorted_periods) - 1):
-
-                current_period = sorted_periods[index]
-                next_period = sorted_periods[index + 1]
-
-                if (
-                    current_period["end_time"]
-                    > next_period["start_time"]
-                ):
-                    return CustomResponse.errorResponse(
-                        description=(
-                            "Periods overlap: "
-                            f"Period {current_period['period_number']} "
-                            f"and Period {next_period['period_number']}."
-                        )
-                    )
-
-            # ------------------------------------------------------
-            # TIMETABLE HEADERS
-            # ------------------------------------------------------
-
-            timetable_headers = [
-                str(cell.value).strip()
-                if cell.value is not None else ""
-                for cell in timetable_sheet[1]
-            ]
-
-            required_timetable_headers = [
-                "Day",
-                "Period",
-                "Subject",
-                "Teacher",
-                "Notes",
-            ]
-
-            for header in required_timetable_headers:
-
+            timetable_headers = self.read_headers(timetable_sheet)
+            for header in self.REQUIRED_TIMETABLE_HEADERS:
                 if header not in timetable_headers:
                     return CustomResponse.errorResponse(
-                        description=(
-                            f"{header} column is missing "
-                            "in Timetable sheet."
-                        )
+                        description=f"{header} column is missing in Timetable sheet."
                     )
 
-            # ------------------------------------------------------
-            # COUNTERS
-            # ------------------------------------------------------
-
-            period_created_count = 0
-            period_existing_count = 0
-            period_linked_count = 0
-
-            success_count = 0
-            updated_count = 0
-            failed_count = 0
-
-            errors = []
-
-            # ------------------------------------------------------
-            # CREATE PERIODS AND TIMETABLE
-            # ------------------------------------------------------
-
+            # ---------------- write (one transaction) ----------------
             with transaction.atomic():
 
-                periods = {}
+                periods, period_counts = self.sync_periods(school, grade, period_data)
 
-                # ----------------------------------------------
-                # CREATE / GET PERIODS  (for THIS grade)
-                #   - same number + same time  -> reuse; link this grade
-                #   - same number, other time  -> error
-                #   - new number               -> create ONLY for this grade
-                # ----------------------------------------------
+                detached = self.detach_overlapping_periods(school, grade, periods)
 
-                for period_number, data in period_data.items():
-
-                    period = (
-                        TimetablePeriod.objects
-                        .prefetch_related("grades")
-                        .filter(
-                            school=school,
-                            period_number=period_number,
-                            start_time=data["start_time"],
-                            end_time=data["end_time"],
-                        )
-                        .first()
-                    )
-
-                    if period:
-
-                        if period.is_break != data["is_break"]:
-                            raise ValueError(
-                                f"Period '{period_number}' already "
-                                "exists with a different Is Break value."
-                            )
-
-                        period_grade_ids = {g.id for g in period.grades.all()}
-
-                        # limited to other grades -> add this grade too
-                        if period_grade_ids and grade.id not in period_grade_ids:
-                            period.grades.add(grade)
-                            period_linked_count += 1
-
-                        periods[period_number] = period
-                        period_existing_count += 1
-
-                    else:
-
-                        period = TimetablePeriod.objects.create(
-                            school=school,
-                            name=data["name"],
-                            period_number=period_number,
-                            start_time=data["start_time"],
-                            end_time=data["end_time"],
-                            is_break=data["is_break"],
-                        )
-                        # new period from a grade's sheet = only that grade
-                        period.grades.set([grade])
-
-                        periods[period_number] = period
-                        period_created_count += 1
-
-                        # ----------------------------------------------
-                        # NO CLASH WITH OTHER PERIODS OF THIS GRADE
-                        # (periods outside this sheet that this grade also uses)
-                        # ----------------------------------------------
-
-                        sheet_period_ids = {p.id for p in periods.values()}
-
-                        for period in periods.values():
-                            others = (
-                                TimetablePeriod.objects
-                                .filter(
-                                    school=school,
-                                    status=TimetablePeriod.Status.ACTIVE,
-                                    start_time__lt=period.end_time,
-                                    end_time__gt=period.start_time,
-                                )
-                                .exclude(id__in=sheet_period_ids)
-                                .prefetch_related("grades")
-                            )
-                            for other in others:
-                                other_grade_ids = {g.id for g in other.grades.all()}
-                                if not other_grade_ids or grade.id in other_grade_ids:
-                                    raise ValueError(
-                                        f"Period '{period.name}' "
-                                        f"({period.start_time:%H:%M}-{period.end_time:%H:%M}) "
-                                        f"overlaps with '{other.name}' "
-                                        f"({other.start_time:%H:%M}-{other.end_time:%H:%M}) "
-                                        f"for {grade.name}. Limit '{other.name}' to other "
-                                        "grades first, or fix the times."
-                                    )
-
-                # ----------------------------------------------
-                # CREATE / GET TIMETABLE
-                # ----------------------------------------------
-
-                timetable, created = (
-                    Timetable.objects.get_or_create(
-                        school=school,
-                        academic_year=academic_year,
-                        term=term,
-                        defaults={
-                            "status": Timetable.Status.ACTIVE,
-                        },
-                    )
+                timetable, timetable_created = Timetable.objects.get_or_create(
+                    school=school,
+                    academic_year=academic_year,
+                    term=term,
+                    defaults={"status": Timetable.Status.ACTIVE},
                 )
 
-                # ----------------------------------------------
-                # PROCESS TIMETABLE ROWS
-                # ----------------------------------------------
-
-                working_days = set()
-
-                for row_number, row in enumerate(
-                    timetable_sheet.iter_rows(
-                        min_row=2,
-                        values_only=True,
-                    ),
-                    start=2,
-                ):
-
-                    data = {}
-
-                    try:
-
-                        with transaction.atomic():
-
-                            data = dict(
-                                zip(timetable_headers, row)
-                            )
-
-                            # Skip empty rows
-                            if not any(
-                                value not in [None, ""]
-                                for value in row
-                            ):
-                                continue
-
-                            # ----------------------------------
-                            # VALUES
-                            # ----------------------------------
-
-                            day_of_week = str(
-                                data.get("Day") or ""
-                            ).strip().upper()
-
-                            period_value = data.get("Period")
-
-                            subject_name = str(
-                                data.get("Subject") or ""
-                            ).strip()
-
-                            teacher_name = str(
-                                data.get("Teacher") or ""
-                            ).strip()
-
-                            notes = data.get("Notes")
-
-                            # ----------------------------------
-                            # REQUIRED VALUES
-                            # ----------------------------------
-
-                            if not day_of_week:
-                                raise ValueError("Day is required.")
-
-                            if period_value in [None, ""]:
-                                raise ValueError("Period is required.")
-
-                            # ----------------------------------
-                            # DAY VALIDATION
-                            # ----------------------------------
-
-                            if (
-                                day_of_week
-                                not in TimetableEntry.DayOfWeek.values
-                            ):
-                                raise ValueError(
-                                    f"Invalid day '{day_of_week}'."
-                                )
-
-                            # ----------------------------------
-                            # PERIOD VALIDATION
-                            # ----------------------------------
-
-                            try:
-                                period_number = int(float(period_value))
-                            except (ValueError, TypeError):
-                                raise ValueError(
-                                    f"Invalid period '{period_value}'."
-                                )
-
-                            period = periods.get(period_number)
-
-                            if not period:
-                                raise ValueError(
-                                    f"Period '{period_number}' not found "
-                                    "in Periods sheet."
-                                )
-                            period_grade_ids = set(period.grades.values_list("id", flat=True))
-                            if period_grade_ids and grade.id not in period_grade_ids:
-                                raise ValueError(
-                                    f"Period '{period.name}' is not for grade {grade.name}."
-                                )
-
-                            # ----------------------------------
-                            # BREAK PERIOD SHOULD NOT BE IN SHEET
-                            # ----------------------------------
-
-                            if period.is_break:
-                                raise ValueError(
-                                    f"Period '{period_number}' is a break "
-                                    "period. Do not add it to the "
-                                    "Timetable sheet."
-                                )
-
-                            # ----------------------------------
-                            # SUBJECT VALIDATION
-                            # ----------------------------------
-
-                            if not subject_name:
-                                raise ValueError(
-                                    "Subject is required."
-                                )
-
-                            subject = Subject.objects.filter(
-                                school=school,
-                                name__iexact=subject_name,
-                            ).first()
-
-                            if not subject:
-                                raise ValueError(
-                                    f"Subject '{subject_name}' not found."
-                                )
-
-                            # ----------------------------------
-                            # TEACHER VALIDATION
-                            # ----------------------------------
-
-                            if not teacher_name:
-                                raise ValueError(
-                                    "Teacher is required."
-                                )
-
-                            teacher = Staff.objects.filter(
-                                school=school,
-                                name__iexact=teacher_name,
-                                status=Staff.Status.ACTIVE,
-                            ).first()
-
-                            if not teacher:
-                                raise ValueError(
-                                    f"Teacher '{teacher_name}' not found."
-                                )
-
-                            # ----------------------------------
-                            # CREATE / UPDATE NORMAL ENTRY
-                            # ----------------------------------
-
-                            entry, entry_created = (
-                                TimetableEntry.objects.update_or_create(
-                                    timetable=timetable,
-                                    section=section,
-                                    day_of_week=day_of_week,
-                                    period=period,
-                                    defaults={
-                                        "grade": grade,
-                                        "subject": subject,
-                                        "teacher": teacher,
-                                        "notes": notes,
-                                        "status": (
-                                            TimetableEntry.Status.ACTIVE
-                                        ),
-                                    },
-                                )
-                            )
-
-                            working_days.add(day_of_week)
-
-                            if entry_created:
-                                success_count += 1
-                            else:
-                                updated_count += 1
-
-                    except IntegrityError as exc:
-
-                        failed_count += 1
-
-                        errors.append({
-                            "row": row_number,
-                            "message": (
-                                "Duplicate timetable entry or invalid "
-                                "timetable data."
-                            ),
-                        })
-
-                        application_logger.warning(
-                            "timetable_bulk_upload_row_failed",
-                            extra={
-                                "performed_by": str(request.user.id),
-                                "school_id": str(school.id),
-                                "file_name": file.name,
-                                "row_number": row_number,
-                                "error": str(exc),
-                            },
+                old_entries_deactivated = 0
+                if detached:
+                    old_entries_deactivated = (
+                        TimetableEntry.objects
+                        .filter(
+                            timetable=timetable,
+                            grade=grade,
+                            period_id__in=list(detached.keys()),
+                            status=TimetableEntry.Status.ACTIVE,
                         )
+                        .update(status=TimetableEntry.Status.INACTIVE)
+                    )
 
-                    except Exception as exc:
+                result = self.import_rows(
+                    request, school, grade, section, timetable, periods, timetable_sheet, file.name,
+                )
 
-                        failed_count += 1
+                self.create_break_entries(request, school, grade, section, timetable, periods, result)
 
-                        errors.append({
-                            "row": row_number,
-                            "message": str(exc),
-                        })
-
-                        application_logger.warning(
-                            "timetable_bulk_upload_row_failed",
-                            extra={
-                                "performed_by": str(request.user.id),
-                                "school_id": str(school.id),
-                                "file_name": file.name,
-                                "row_number": row_number,
-                                "day": data.get("Day"),
-                                "period": data.get("Period"),
-                                "subject": data.get("Subject"),
-                                "teacher": data.get("Teacher"),
-                                "error": str(exc),
-                            },
-                        )
-
-                # ----------------------------------------------
-                # AUTOMATICALLY CREATE BREAK ENTRIES
-                # ----------------------------------------------
-
-                break_periods = [
-                    period
-                    for period in periods.values()
-                    if period.is_break
-                ]
-
-                for day in sorted(working_days):
-
-                    for period in break_periods:
-
-                        try:
-
-                            with transaction.atomic():
-
-                                entry, entry_created = (
-                                    TimetableEntry.objects.update_or_create(
-                                        timetable=timetable,
-                                        section=section,
-                                        day_of_week=day,
-                                        period=period,
-                                        defaults={
-                                            "grade": grade,
-                                            "subject": None,
-                                            "teacher": None,
-                                            "notes": period.name,
-                                            "status": (
-                                                TimetableEntry.Status.ACTIVE
-                                            ),
-                                        },
-                                    )
-                                )
-
-                                if entry_created:
-                                    success_count += 1
-                                else:
-                                    updated_count += 1
-
-                        except Exception as exc:
-
-                            failed_count += 1
-
-                            errors.append({
-                                "row": f"AUTO_BREAK_{day}_{period.period_number}",
-                                "message": str(exc),
-                            })
-
-                            application_logger.warning(
-                                "timetable_break_creation_failed",
-                                extra={
-                                    "performed_by": str(request.user.id),
-                                    "school_id": str(school.id),
-                                    "day": day,
-                                    "period": period.period_number,
-                                    "error": str(exc),
-                                },
-                            )
-
-            # ------------------------------------------------------
-            # FINAL LOG
-            # ------------------------------------------------------
-
+            # ---------------- log + response ----------------
             application_logger.info(
                 "timetable_bulk_upload_completed",
                 extra={
@@ -4028,101 +3673,75 @@ class BulkUploadTimetableAPIView(APIView):
                     "academic_year_id": str(academic_year.id),
                     "grade_id": str(grade.id),
                     "section_id": str(section.id),
-                    "period_created_count": period_created_count,
-                    "period_existing_count": period_existing_count,
-                    "success_count": success_count,
-                    "updated_count": updated_count,
-                    "failed_count": failed_count,
+                    "period_created_count": period_counts["created"],
+                    "period_existing_count": period_counts["existing"],
+                    "period_linked_count": period_counts["linked_to_grade"],
+                    "periods_detached": len(detached),
+                    "old_entries_deactivated": old_entries_deactivated,
+                    "success_count": result["created"],
+                    "updated_count": result["updated"],
+                    "failed_count": result["failed"],
                 },
             )
-
-            # ------------------------------------------------------
-            # RESPONSE
-            # ------------------------------------------------------
 
             return CustomResponse.successResponse(
                 description="Timetable bulk upload completed.",
                 data={
-                    "academic_year": {
-                        "id": academic_year.id,
-                        "name": academic_year.name,
-                    },
-                    "grade": {
-                        "id": grade.id,
-                        "name": grade.name,
-                    },
-                    "section": {
-                        "id": section.id,
-                        "name": section.name,
-                    },
-                                        "periods": {
-                        "created": period_created_count,
-                        "existing": period_existing_count,
-                        "linked_to_grade": period_linked_count,
-                        "total": (
-                            period_created_count
-                            + period_existing_count
-                        ),
+                    "academic_year": {"id": academic_year.id, "name": academic_year.name},
+                    "grade": {"id": grade.id, "name": grade.name},
+                    "section": {"id": section.id, "name": section.name},
+                    "periods": {
+                        "created": period_counts["created"],
+                        "existing": period_counts["existing"],
+                        "linked_to_grade": period_counts["linked_to_grade"],
+                        "detached_from_grade": [
+                            {
+                                "id": str(p.id),
+                                "name": p.name,
+                                "period_number": p.period_number,
+                                "time": f"{p.start_time:%H:%M}-{p.end_time:%H:%M}",
+                            }
+                            for p in detached.values()
+                        ],
+                        "total": period_counts["created"] + period_counts["existing"],
                     },
                     "timetable": {
-                        "created": created,
+                        "created": timetable_created,
                         "id": timetable.id,
+                        "old_entries_deactivated": old_entries_deactivated,
                     },
-                    "working_days": sorted(working_days),
-                    "total_records": (
-                        success_count + failed_count
-                    ),
-                    "success_count": success_count,
-                    "updated_count": updated_count,
-                    "failed_count": failed_count,
-                    "errors": errors,
+                    "working_days": sorted(result["working_days"]),
+                    "total_records": result["created"] + result["updated"] + result["failed"],
+                    "success_count": result["created"],
+                    "updated_count": result["updated"],
+                    "failed_count": result["failed"],
+                    "errors": result["errors"],
                 },
             )
 
         except ValueError as exc:
-
             application_logger.warning(
                 "timetable_bulk_upload_failed",
-                extra={
-                    "performed_by": str(request.user.id),
-                    "school_id": (
-                        str(request.school.id)
-                        if request.school else None
-                    ),
-                    "error": str(exc),
-                },
+                extra={"performed_by": str(request.user.id),
+                       "school_id": str(school.id) if school else None,
+                       "error": str(exc)},
             )
-
-            return CustomResponse.errorResponse(
-                description=str(exc)
-            )
+            return CustomResponse.errorResponse(description=str(exc))
 
         except IntegrityError as exc:
-
             application_logger.exception(
                 "timetable_bulk_upload_database_error",
-                extra={
-                    "performed_by": str(request.user.id),
-                    "error": str(exc),
-                },
+                extra={"performed_by": str(request.user.id), "error": str(exc)},
             )
-
-            return CustomResponse.errorResponse(
-                description="Unable to upload timetable."
-            )
+            return CustomResponse.errorResponse(description="Unable to upload timetable.")
 
         except Exception as exc:
-
             application_logger.exception(
-                "timetable_create_exception",
-                extra={
-                    "requested_by": str(request.user.id),
-                    "error": str(exc),
-                },
+                "timetable_bulk_upload_exception",
+                extra={"performed_by": str(request.user.id), "error": str(exc)},
             )
-
             return CustomResponse.errorResponse(
-                description=str(exc)
+                description="Failed to upload timetable.", status=500,
             )
 
 
