@@ -1,3 +1,4 @@
+from django.db.models import Count, Q
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -163,6 +164,16 @@ class CurriculumSubjectListAPIView(APIView):
             ).select_related(
                 "curriculum",
                 "grade"
+            ).annotate(
+                published_lessons=Count(
+                    "lessons",
+                    filter=Q(
+                        lessons__grade_id=grade_id,
+                        lessons__status=CurriculumLesson.Status.PUBLISHED,
+                        lessons__is_active=True,
+                        lessons__is_deleted=False,
+                    ),
+                )
             ).order_by(
                 "serial_number"
             )
@@ -178,7 +189,7 @@ class CurriculumSubjectListAPIView(APIView):
                     "name": subject.name,
                     "description": subject.description,
                     "thumbnail_image": subject.thumbnail_image,
-                    "total_lessons": subject.total_lessons,
+                    "total_lessons": subject.published_lessons,
                     "serial_number": subject.serial_number
                 })
 
