@@ -5688,6 +5688,7 @@ class HallTicketListAPIView(APIView):
                             student.admission_number
                         ),
                         "photo":student.photo_url,
+                        "roll_number":student.roll_number,
 
                         "grade": (
                             student.grade.name
