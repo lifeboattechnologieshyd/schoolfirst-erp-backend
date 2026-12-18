@@ -28,7 +28,7 @@ class FeelsLISTAPIView(APIView):
                 feels = feels.filter(
                     Q(title__icontains=search) |
                     Q(description__icontains=search) |
-                    Q(category__icontains=search)|
+                    # Q(category__icontains=search)|
                     Q(serial_number__icontains=search)
                 )
 
