@@ -4080,3 +4080,308 @@ class TeacherDashboardAPIView(APIView):
             data=data,
             description="Teacher dashboard fetched successfully.",
         )
+
+
+from apps.timetable.models import TimetableTerm          # add to the imports at the top
+
+PW_EVENTS_LIMIT = 3
+
+
+# ---------------------------------------------------------------------
+# helpers (prefixed pw_ so they never clash with other dashboards)
+# ---------------------------------------------------------------------
+def pw_current_term(school, today):
+    return (
+        TimetableTerm.objects
+        .filter(
+            school=school,
+            status=TimetableTerm.Status.ACTIVE,
+            start_date__lte=today,
+            end_date__gte=today,
+        )
+        .order_by("-start_date")
+        .first()
+    )
+
+
+def pw_is_working_day(school, today):
+    if today.weekday() == 6:                                   # Sunday
+        return False
+    return not AcademicCalendarHoliday.objects.filter(
+        calendar__school=school, date=today,
+    ).exists()
+
+
+def pw_students(school, academic_year):
+    students = Student.objects.filter(school=school, status=Student.Status.ACTIVE)
+    if academic_year:
+        students = students.filter(academic_year=academic_year)
+    return students
+
+
+def pw_student_attendance(school, students, today):
+    """Present / Absent / Late / On leave counts for today."""
+    S = StudentAttendance.AttendanceStatus
+    counts = (
+        StudentAttendance.objects
+        .filter(school=school, attendance_date=today, student__in=students)
+        .aggregate(
+            present=Count("id", filter=Q(status__in=[S.PRESENT, S.HALF_DAY])),
+            late=Count("id", filter=Q(status=S.LATE)),
+            absent=Count("id", filter=Q(status=S.ABSENT)),
+            on_leave=Count("id", filter=Q(status=S.LEAVE)),
+            marked=Count("id"),
+        )
+    )
+    total = students.count()
+    counts["enrolled"] = total
+    counts["not_marked"] = max(total - counts["marked"], 0)
+    counts["present_percentage"] = percent(counts["present"] + counts["late"], total)
+    return counts
+
+
+def pw_sections_not_marked(school, students, today, working_day):
+    """Sections that have active students but no attendance today."""
+    if not working_day:
+        return []
+
+    section_ids = set(
+        students.exclude(section__isnull=True).values_list("section_id", flat=True)
+    )
+    marked = set(
+        StudentAttendance.objects
+        .filter(school=school, attendance_date=today, section_id__in=section_ids)
+        .values_list("section_id", flat=True)
+        .distinct()
+    )
+    missing = (
+        Section.objects
+        .select_related("grade", "class_teacher")
+        .filter(id__in=section_ids - marked)
+        .order_by("grade__display_order", "grade__name", "name")
+    )
+    return [
+        {
+            "section_id": str(s.id),
+            "class_name": f"{s.grade.name}-{s.name}",
+            "class_teacher": s.class_teacher.name if s.class_teacher_id else None,
+        }
+        for s in missing
+    ]
+
+
+def pw_marks_overdue(school, academic_year, today):
+    """
+    Exam papers whose result date has passed but marks are not fully entered.
+    Returns {"count", "examinations": [{id, name, result_date, papers}]}
+    """
+    schedules = (
+        ExaminationSchedule.objects
+        .select_related("examination", "grade", "subject")
+        .filter(
+            examination__school=school,
+            examination__status__in=[
+                Examination.Status.SCHEDULED,
+                Examination.Status.COMPLETED,
+            ],
+            examination__result_date__lt=today,
+            exam_date__lte=today,
+        )
+        .annotate(entered=Count("results", distinct=True))
+    )
+    if academic_year:
+        schedules = schedules.filter(examination__academic_year=academic_year)
+
+    strength = dict(
+        Student.objects
+        .filter(school=school, status=Student.Status.ACTIVE)
+        .values_list("grade_id")
+        .annotate(n=Count("id"))
+    )
+
+    exams = {}
+    count = 0
+    for sch in schedules:
+        total = strength.get(sch.grade_id, 0)
+        if total and sch.entered < total:
+            count += 1
+            exam = exams.setdefault(sch.examination_id, {
+                "examination_id": str(sch.examination_id),
+                "name": sch.examination.name,
+                "result_date": sch.examination.result_date,
+                "papers": 0,
+            })
+            exam["papers"] += 1
+
+    return {
+        "count": count,
+        "examinations": sorted(exams.values(), key=lambda e: e["result_date"]),
+    }
+
+
+def pw_section_count(students):
+    return students.exclude(section__isnull=True).values("section_id").distinct().count()
+
+
+# ---------------------------------------------------------------------
+# API
+# ---------------------------------------------------------------------
+class PrincipalWebDashboardAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "dashboard.principal"
+
+    def get(self, request):
+        school = request.school
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        now = get_school_now()
+        today = now.date()
+        if request.query_params.get("date"):
+            today = parse_date(request.query_params["date"]) or today
+
+        try:
+            academic_year = get_current_academic_year(school, today)
+            term = pw_current_term(school, today)
+            working_day = pw_is_working_day(school, today)
+
+            students = pw_students(school, academic_year)
+            school_today = build_school_today(school, academic_year, today)
+            attendance = pw_student_attendance(school, students, today)
+            leaves = build_leave_requests(school, today)
+            fees = build_fee_overview(school, academic_year, today)
+            not_marked = pw_sections_not_marked(school, students, today, working_day)
+            marks = pw_marks_overdue(school, academic_year, today)
+
+            staff = school_today["staff"]
+            events = build_upcoming_events(school, today)[:PW_EVENTS_LIMIT]
+            for event in events:
+                event["is_today"] = event["days_until"] == 0
+
+            # ---------------- needs attention ----------------
+            needs_attention = []
+            if not_marked:
+                needs_attention.append({
+                    "type": "ATTENDANCE",
+                    "title": f"{len(not_marked)} classes not marked",
+                    "subtitle": "Attendance entries missing today",
+                    "badge": "Pending",
+                    "items": not_marked,
+                })
+            if marks["count"]:
+                first = marks["examinations"][0]
+                needs_attention.append({
+                    "type": "MARKS",
+                    "title": f"{marks['count']} marks entries overdue",
+                    "subtitle": first["name"],
+                    "badge": "Overdue",
+                    "examination_id": first["examination_id"],
+                })
+            if leaves["pending_count"]:
+                needs_attention.append({
+                    "type": "LEAVE",
+                    "title": f"{leaves['pending_count']} staff leave requests",
+                    "subtitle": "Awaiting your review",
+                    "badge": "Review",
+                })
+            # applications: no admissions model yet -> nothing added
+
+            data = {
+                "date": today,
+                "is_working_day": working_day,
+                "academic_year": (
+                    {"id": str(academic_year.id), "name": academic_year.name}
+                    if academic_year else None
+                ),
+                "term": (
+                    {"id": str(term.id), "name": term.name,
+                     "start_date": term.start_date, "end_date": term.end_date}
+                    if term else None
+                ),
+
+                # ---------------- top cards ----------------
+                "cards": {
+                    "present_today": {
+                        "percentage": school_today["students"]["percentage"],
+                        "present": school_today["students"]["present"],
+                        "total": school_today["students"]["total"],
+                        "attendance_marked": school_today["students"]["attendance_marked"],
+                    },
+                    "total_students": {
+                        "count": attendance["enrolled"],
+                        "sections": pw_section_count(students),
+                    },
+                    "applications": None,          # no admissions model yet
+                    "fees_collected": {
+                        "collected": fees["collected"],
+                        "total": fees["total"],
+                        "collected_percentage": fees["collected_percentage"],
+                    },
+                },
+
+                # ---------------- leadership overview ----------------
+                "leadership_overview": {
+                    "staffing": {
+                        "percentage": staff["percentage"],
+                        "present": staff["present"],
+                        "total": staff["total"],
+                        "not_marked": max(staff["total"] - staff["marked"], 0),
+                        "on_leave_today": leaves["staff_on_leave_today"],
+                        "leave_requests_pending": leaves["pending_count"],
+                        "leave_requests": leaves["items"],
+                    },
+                    "campus_maintenance": None,    # no maintenance model yet
+                    "fee_collection": {
+                        "collected": fees["collected"],
+                        "total": fees["total"],
+                        "pending": fees["pending"],
+                        "collected_percentage": fees["collected_percentage"],
+                        "pending_percentage": fees["pending_percentage"],
+                        "overdue_students": fees["overdue_students_count"],
+                    },
+                },
+
+                # ---------------- school updates ----------------
+                "school_updates": {
+                    "upcoming_events": events,
+                    "calendar_video": build_calendar_video(today),
+                },
+
+                # ---------------- attendance & follow-up ----------------
+                "student_attendance": {
+                    "date": today,
+                    "enrolled": attendance["enrolled"],
+                    "present": attendance["present"],
+                    "absent": attendance["absent"],
+                    "late": attendance["late"],
+                    "on_leave": attendance["on_leave"],
+                    "not_marked": attendance["not_marked"],
+                    "present_percentage": attendance["present_percentage"],
+                },
+                "needs_attention": {
+                    "count": len(needs_attention),
+                    "items": needs_attention,
+                },
+            }
+
+        except Exception:
+            application_logger.exception(
+                "principal_web_dashboard_failed",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+            )
+            return CustomResponse.errorResponse(
+                description="Unable to fetch dashboard.",
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        application_logger.info(
+            "principal_web_dashboard_fetched",
+            school_id=str(school.id),
+            requested_by=str(request.user.id),
+            date=str(today),
+        )
+        return CustomResponse.successResponse(
+            data=data,
+            description="Dashboard fetched successfully.",
+        )

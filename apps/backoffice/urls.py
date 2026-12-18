@@ -29,7 +29,7 @@ from apps.backoffice.views.curriculum import CurriculumListAPIView, CurriculumCr
 from apps.backoffice.views.dashboard import SchoolDashboardAPIView, HomeworkDashboardAPIView, PrincipalDashboardAPIView, \
     ExamResultsAnalyticsAPIView, StaffDashboardAPIView, TransportDashboardAPIView, StudentDashboardAPIView, \
     SchoolManagementDashboardAPIView, AcademicCalendarDashboardAPIView, PrincipalCalendarDashboardAPIView, \
-    TeacherDashboardAPIView
+    TeacherDashboardAPIView, PrincipalWebDashboardAPIView
 from apps.backoffice.views.edutainment import  \
     FeedCategoryDetailAPIView, DIYMaterialsAPIView, DIYStepsAPIView, \
     DIYContentUpdateAPIView, FeedCategoryCreateAPIView, FeedCategoryListAPIView, FeedCreateAPIView, FeedListAPIView, \
@@ -940,6 +940,8 @@ urlpatterns = [
     path("dashboard/calendar/principal",PrincipalCalendarDashboardAPIView.as_view()),
 
     path("teacher/dashboard",TeacherDashboardAPIView.as_view()),
+
+    path("principal/web/dashboard",PrincipalWebDashboardAPIView.as_view()),
 
 
     path("messaging/inbox", TeacherInboxAPIView.as_view(),),
