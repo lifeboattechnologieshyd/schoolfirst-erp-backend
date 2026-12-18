@@ -1129,6 +1129,24 @@ class TeacherHomeworkSubmissionListAPIView(APIView):
                 return CustomResponse.errorResponse(
                     description="Homework not found."
                 )
+            section_id = request.query_params.get("section_id")
+            status_filter = (request.query_params.get("status") or "").upper()
+
+            homework_section_ids = {
+                hs.section_id for hs in homework.homework_sections.all()
+            }
+
+            if section_id:
+                section_uuid = parse_uuid(section_id)
+                if section_uuid is None or section_uuid not in homework_section_ids:
+                    return CustomResponse.errorResponse(
+                        description="This homework is not assigned to the selected section."
+                    )
+
+            if status_filter and status_filter not in HomeworkSubmission.Status.values:
+                return CustomResponse.errorResponse(
+                    description=f"status must be one of {HomeworkSubmission.Status.values}."
+                )
 
             students = Student.objects.select_related(
                 "section",
@@ -1136,7 +1154,13 @@ class TeacherHomeworkSubmissionListAPIView(APIView):
                 grade=homework.grade,
                 section__homework_sections__homework=homework,
                 status=Student.Status.ACTIVE,
-            ).distinct().order_by(
+            )
+
+            if section_id:
+                students = students.filter(section_id=section_uuid)
+
+            students = students.distinct().order_by(
+                "section__name",
                 "roll_number",
             )
 
@@ -1159,12 +1183,25 @@ class TeacherHomeworkSubmissionListAPIView(APIView):
             ]
 
             data = []
+            summary = {
+                HomeworkSubmission.Status.PENDING: 0,
+                HomeworkSubmission.Status.SUBMITTED: 0,
+                HomeworkSubmission.Status.CHECKED: 0,
+            }
 
             for student in students:
 
                 submission = submission_map.get(
                     student.id,
                 )
+                status_value = (
+                    submission.status if submission else HomeworkSubmission.Status.PENDING
+                )
+
+                summary[status_value] = summary.get(status_value, 0) + 1
+
+                if status_filter and status_value != status_filter:
+                    continue
 
                 data.append({
 
@@ -1175,6 +1212,10 @@ class TeacherHomeworkSubmissionListAPIView(APIView):
                         "roll_number": student.roll_number,
                         "name": student.name,
                         "photo_url": student.photo_url,
+                        "section": (
+                            {"id": str(student.section.id), "name": student.section.name}
+                            if student.section_id else None
+                        ),
                     },
 
                     "submission": {
@@ -1247,6 +1288,13 @@ class TeacherHomeworkSubmissionListAPIView(APIView):
 
                     },
                     "sections": sections,
+                    "selected_section_id": section_id,
+                    "summary": {
+                        "total": sum(summary.values()),
+                        "pending": summary[HomeworkSubmission.Status.PENDING],
+                        "submitted": summary[HomeworkSubmission.Status.SUBMITTED],
+                        "checked": summary[HomeworkSubmission.Status.CHECKED],
+                    },
                     "students": data,
                 },
                 total_count=len(data),
