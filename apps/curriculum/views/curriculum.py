@@ -48,16 +48,14 @@ class CurriculumListAPIView(APIView):
             data = []
 
             for curriculum in curriculums:
-
                 grades_data = [
                     {
                         "id": str(grade.id),
                         "name": grade.name,
                         "sort_order": grade.sort_order,
                     }
-                    for grade in curriculum.grades.filter(
-                        is_active=True
-                    )
+                    for grade in curriculum.active_grades
+
                 ]
 
                 data.append({
