@@ -38,7 +38,7 @@ class CurriculumListAPIView(APIView):
             ).prefetch_related(
                 Prefetch(
                     "grades",
-                    queryset=Grades.objects.filter(is_active=True).order_by("sort_order"),
+                    queryset=Grades.objects.filter(is_active=True).order_by("-sort_order"),
                     to_attr="active_grades",
                 )
             ).distinct().order_by(
