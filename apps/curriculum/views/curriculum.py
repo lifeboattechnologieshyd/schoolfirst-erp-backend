@@ -1,4 +1,4 @@
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Prefetch
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -36,9 +36,13 @@ class CurriculumListAPIView(APIView):
                 is_active=True,
                 is_deleted=False
             ).prefetch_related(
-                "grades"
+                Prefetch(
+                    "grades",
+                    queryset=Grades.objects.filter(is_active=True).order_by("sort_order"),
+                    to_attr="active_grades",
+                )
             ).distinct().order_by(
-                "sort_order"
+                "serial_number"
             )
 
             data = []
