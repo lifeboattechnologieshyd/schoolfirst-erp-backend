@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "f2a00b34-a84f-4d34-96c4-86838745f8d7",
+    "_postman_id": "50d7bdf8-8c38-47ee-9e94-523f3f969b41",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -9702,6 +9702,39 @@
             },
             "description": "View: TeacherDashboardAPIView (apps.backoffice.views.dashboard)\nBody/query fields are read from the code; example values are placeholders."
           }
+        },
+        {
+          "name": "Principal Web Dashboard [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/principal/web/dashboard",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "principal",
+                "web",
+                "dashboard"
+              ],
+              "query": [
+                {
+                  "key": "date",
+                  "value": "2026-11-26",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: PrincipalWebDashboardAPIView (apps.backoffice.views.dashboard)\nPermission: dashboard.principal\nBody/query fields are read from the code; example values are placeholders."
+          }
         }
       ]
     },
@@ -14331,6 +14364,18 @@
                 {
                   "key": "homework_id",
                   "value": "{{homeworkId}}"
+                }
+              ],
+              "query": [
+                {
+                  "key": "section_id",
+                  "value": "{{sectionId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "status",
+                  "value": "ACTIVE",
+                  "disabled": true
                 }
               ]
             },
