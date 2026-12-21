@@ -38,7 +38,7 @@ class CurriculumListAPIView(APIView):
             ).prefetch_related(
                 "grades"
             ).distinct().order_by(
-                "serial_number"
+                "sort_order"
             )
 
             data = []
@@ -48,7 +48,8 @@ class CurriculumListAPIView(APIView):
                 grades_data = [
                     {
                         "id": str(grade.id),
-                        "name": grade.name
+                        "name": grade.name,
+                        "sort_order": grade.sort_order,
                     }
                     for grade in curriculum.grades.filter(
                         is_active=True
