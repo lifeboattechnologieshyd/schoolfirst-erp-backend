@@ -233,7 +233,7 @@ class SendNotificationAPIView(APIView):
 
             targets = []
             for t in raw_targets:
-                target_type = str(t.get("type") or "").upper()
+                target_type = str(t.get("type") or "")
 
                 if target_type in (T.ALL, T.PARENTS, T.STAFF):
                     targets.append({"type": target_type})
