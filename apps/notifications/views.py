@@ -212,84 +212,96 @@ class SendNotificationAPIView(APIView):
     required_permission = "notification.create"
 
     def post(self, request):
-        school = request.school
-        if school is None:
-            return CustomResponse.errorResponse(description="School not found.")
+        try:
+            school = request.school
+            if school is None:
+                return CustomResponse.errorResponse(description="School not found.")
 
-        title = (request.data.get("title") or "").strip()
-        body = (request.data.get("body") or "").strip()
-        category = str(request.data.get("category") or Notification.Category.ANNOUNCEMENT).upper()
-        raw_targets = request.data.get("targets") or []
+            title = (request.data.get("title") or "").strip()
+            body = (request.data.get("body") or "").strip()
+            category = str(request.data.get("category") or Notification.Category.ANNOUNCEMENT).upper()
+            raw_targets = request.data.get("targets") or []
 
-        if not title or not body:
-            return CustomResponse.errorResponse(description="title and body are required.")
-        if len(title) > 150:
-            return CustomResponse.errorResponse(description="title must be 150 characters or less.")
-        if category not in Notification.Category.values:
-            return CustomResponse.errorResponse(description=f"category must be one of {Notification.Category.values}.")
-        if not isinstance(raw_targets, list) or not raw_targets:
-            return CustomResponse.errorResponse(description="targets must be a non-empty list.")
+            if not title or not body:
+                return CustomResponse.errorResponse(description="title and body are required.")
+            if len(title) > 150:
+                return CustomResponse.errorResponse(description="title must be 150 characters or less.")
+            if category not in Notification.Category.values:
+                return CustomResponse.errorResponse(description=f"category must be one of {Notification.Category.values}.")
+            if not isinstance(raw_targets, list) or not raw_targets:
+                return CustomResponse.errorResponse(description="targets must be a non-empty list.")
 
-        targets = []
-        for t in raw_targets:
-            target_type = str(t.get("type") or "").upper()
+            targets = []
+            for t in raw_targets:
+                target_type = str(t.get("type") or "").upper()
 
-            if target_type in (T.ALL, T.PARENTS, T.STAFF):
-                targets.append({"type": target_type})
+                if target_type in (T.ALL, T.PARENTS, T.STAFF):
+                    targets.append({"type": target_type})
 
-            elif target_type == T.STAFF_TYPE:
-                staff_type = str(t.get("staff_type") or "").upper()
-                if staff_type not in Staff.StaffType.values:
-                    return CustomResponse.errorResponse(description=f"Invalid staff_type '{staff_type}'.")
-                targets.append({"type": target_type, "staff_type": staff_type})
+                elif target_type == T.STAFF_TYPE:
+                    staff_type = str(t.get("staff_type") or "").upper()
+                    if staff_type not in Staff.StaffType.values:
+                        return CustomResponse.errorResponse(description=f"Invalid staff_type '{staff_type}'.")
+                    targets.append({"type": target_type, "staff_type": staff_type})
 
-            elif target_type == T.GRADE:
-                grade = Grade.objects.filter(id=parse_uuid(t.get("id")), school=school).first()
-                if not grade:
-                    return CustomResponse.errorResponse(description="Grade not found.")
-                targets.append({"type": target_type, "grade_id": grade.id})
+                elif target_type == T.GRADE:
+                    grade = Grade.objects.filter(id=parse_uuid(t.get("id")), school=school).first()
+                    if not grade:
+                        return CustomResponse.errorResponse(description="Grade not found.")
+                    targets.append({"type": target_type, "grade_id": grade.id})
 
-            elif target_type == T.SECTION:
-                section = Section.objects.filter(id=parse_uuid(t.get("id")), grade__school=school).first()
-                if not section:
-                    return CustomResponse.errorResponse(description="Section not found.")
-                targets.append({"type": target_type, "section_id": section.id})
+                elif target_type == T.SECTION:
+                    section = Section.objects.filter(id=parse_uuid(t.get("id")), grade__school=school).first()
+                    if not section:
+                        return CustomResponse.errorResponse(description="Section not found.")
+                    targets.append({"type": target_type, "section_id": section.id})
 
-            elif target_type == T.STUDENT:
-                student = Student.objects.filter(id=parse_uuid(t.get("id")), school=school).first()
-                if not student:
-                    return CustomResponse.errorResponse(description="Student not found.")
-                targets.append({"type": target_type, "student_id": student.id})
+                elif target_type == T.STUDENT:
+                    student = Student.objects.filter(id=parse_uuid(t.get("id")), school=school).first()
+                    if not student:
+                        return CustomResponse.errorResponse(description="Student not found.")
+                    targets.append({"type": target_type, "student_id": student.id})
 
-            else:
-                return CustomResponse.errorResponse(
-                    description=f"Invalid target type '{target_type}'. Use ALL, PARENTS, STAFF, STAFF_TYPE, GRADE, SECTION or STUDENT."
-                )
+                else:
+                    return CustomResponse.errorResponse(
+                        description=f"Invalid target type '{target_type}'. Use ALL, PARENTS, STAFF, STAFF_TYPE, GRADE, SECTION or STUDENT."
+                    )
 
-        notification = notify(
-            school=school,
-            title=title,
-            body=body,
-            targets=targets,
-            category=category,
-            data=request.data.get("data") or {},
-            image_url=request.data.get("image_url"),
-            sent_by=request.user,
-        )
+            notification = notify(
+                school=school,
+                title=title,
+                body=body,
+                targets=targets,
+                category=category,
+                data=request.data.get("data") or {},
+                image_url=request.data.get("image_url"),
+                sent_by=request.user,
+            )
 
-        application_logger.info(
-            "notification_created",
-            school_id=str(school.id),
-            requested_by=str(request.user.id),
-            notification_id=str(notification.id),
-            targets=len(targets),
-        )
+            application_logger.info(
+                "notification_created",
+                school_id=str(school.id),
+                requested_by=str(request.user.id),
+                notification_id=str(notification.id),
+                targets=len(targets),
+            )
 
-        return CustomResponse.successResponse(
-            data={"id": str(notification.id), "status": notification.status},
-            description="Notification is being sent.",
-            status=201,
-        )
+            return CustomResponse.successResponse(
+                data={"id": str(notification.id), "status": notification.status},
+                description="Notification is being sent.",
+                status=201,
+            )
+        except Exception as e:
+            application_logger.exception(
+                "notification_creation_failed",
+                school_id=str(getattr(getattr(request, "school", None), "id", None)),
+                requested_by=str(getattr(request.user, "id", None)),
+                error=str(e),
+            )
+            return CustomResponse.errorResponse(
+                description="Something went wrong while sending the notification."
+            )
+
 
 
 class NotificationListAPIView(APIView):
