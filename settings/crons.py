@@ -12,6 +12,8 @@ CRONJOBS = [
 
     ("5 0 * * *","django.core.management.call_command",["schedule_daily_words"],),
 
+    ("30 1 * * *", "django.core.management.call_command", ["sync_push_topics"],),
+
 
 
 

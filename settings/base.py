@@ -68,6 +68,7 @@ INSTALLED_APPS = [
     "apps.feels",
     "apps.assessment",
     "apps.messaging",
+    "apps.notifications",
     # Third Party
     "rest_framework",
     "rest_framework.authtoken",
@@ -170,5 +171,8 @@ PHONEPE_SALT_KEY=os.environ.get("PHONEPE_SALT_KEY","ZDZkZjFmOTQtOGNiMS00NjNiLThh
 API_KEY = os.getenv("API_KEY")
 SENDER_ID = os.getenv("SENDER_ID")
 TEMPLATE_ID = os.getenv("TEMPLATE_ID")
+
+FIREBASE_CREDENTIALS_PARENT = os.environ.get("FIREBASE_CREDENTIALS_PARENT")
+FIREBASE_CREDENTIALS_STAFF = os.environ.get("FIREBASE_CREDENTIALS_STAFF")
 
 

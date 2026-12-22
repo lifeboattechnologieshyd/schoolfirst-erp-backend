@@ -120,6 +120,8 @@ if "apps.assessment" in settings.INSTALLED_APPS:
     urlpatterns.append(path("assessment/", include("apps.assessment.urls")))
 if "apps.messaging" in settings.INSTALLED_APPS:
     urlpatterns.append(path("messaging/",include("apps.messaging.urls")))
+if "apps.notifications" in settings.INSTALLED_APPS:
+    urlpatterns.append(path("notifications/", include("apps.notifications.urls")))
 
 
 
