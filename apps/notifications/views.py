@@ -221,6 +221,25 @@ class SendNotificationAPIView(APIView):
             body = (request.data.get("body") or "").strip()
             category = str(request.data.get("category") or Notification.Category.ANNOUNCEMENT).upper()
             raw_targets = request.data.get("targets") or []
+            # form-data sends targets as a JSON string
+            if isinstance(raw_targets, str):
+                try:
+                    raw_targets = json.loads(raw_targets)
+                except ValueError:
+                    raw_targets = [raw_targets]  # e.g. "PARENTS"
+
+            # accept ["PARENTS", "STAFF"] as shorthand for [{"type": "PARENTS"}, ...]
+            if isinstance(raw_targets, (dict, str)):
+                raw_targets = [raw_targets]
+            raw_targets = [
+                {"type": t} if isinstance(t, str) else t
+                for t in raw_targets
+            ]
+            if not all(isinstance(t, dict) for t in raw_targets):
+                return CustomResponse.errorResponse(
+                    description='targets must be a list like [{"type": "PARENTS"}] '
+                                'or [{"type": "GRADE", "id": "<grade id>"}].'
+                )
 
             if not title or not body:
                 return CustomResponse.errorResponse(description="title and body are required.")
