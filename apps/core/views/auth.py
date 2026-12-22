@@ -199,6 +199,10 @@ class ADMINVerifyOTPAPIView(APIView):
 
         mobile = normalize_mobile(request.data.get("mobile"))
         otp = str(request.data.get("otp", "")).strip()
+        device_id = (request.data.get("device_id") or "").strip() or None
+        device_type = str(request.data.get("device_type") or "").upper() or None
+        fcm_token = (request.data.get("fcm_token") or "").strip() or None
+        app_version = request.data.get("app_version")
 
         auth_logger.info(
             "admin_otp_verification_started",
@@ -322,6 +326,66 @@ class ADMINVerifyOTPAPIView(APIView):
         school_roles = list(
             school_role_mapping.values(),
         )
+        device_session_id = None
+
+        if device_id and device_type in UserDeviceSession.DeviceType.values:
+
+            # a token belongs to one session only
+            if fcm_token:
+                UserDeviceSession.objects.filter(
+                    fcm_token=fcm_token,
+                ).exclude(
+                    user=user,
+                    device_id=device_id,
+                ).update(fcm_token=None)
+
+            device_session, session_created = UserDeviceSession.objects.update_or_create(
+                user=user,
+                device_id=device_id,
+                defaults={
+                    "device_type": device_type,
+                    "fcm_token": fcm_token,
+                    "app_version": app_version,
+                    "ip_address": (
+                            request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+                            or request.META.get("REMOTE_ADDR")
+                    ),
+                    "user_agent": request.META.get("HTTP_USER_AGENT"),
+                    "is_active": True,
+                },
+            )
+            device_session_id = str(device_session.id)
+
+            auth_logger.info(
+                "admin_device_session_saved",
+                user_id=str(user.id),
+                device_session_id=device_session_id,
+                device_type=device_type,
+                session_created=session_created,
+                has_fcm_token=bool(fcm_token),
+            )
+
+            # subscribe to staff topics AFTER commit, in the background
+            # (Firebase calls must not slow down or break login)
+            if fcm_token:
+                session_pk = device_session.pk
+
+                def _sync_staff_topics():
+                    from django.db import close_old_connections
+                    from apps.notifications.topics import sync_device_topics
+                    close_old_connections()
+                    try:
+                        session = UserDeviceSession.objects.get(pk=session_pk)
+                        sync_device_topics(session, app="STAFF")
+                    except Exception:
+                        auth_logger.exception("admin_push_topic_sync_failed", user_id=str(user.id))
+                    finally:
+                        close_old_connections()
+
+                import threading
+                transaction.on_commit(
+                    lambda: threading.Thread(target=_sync_staff_topics, daemon=True).start()
+                )
 
         # Login success logging
         auth_logger.info(
@@ -348,6 +412,7 @@ class ADMINVerifyOTPAPIView(APIView):
                     "access": str(refresh.access_token),
                     "refresh": str(refresh),
                 },
+                "device_session_id": device_session_id,
             },
             description="Login successful.",
         )

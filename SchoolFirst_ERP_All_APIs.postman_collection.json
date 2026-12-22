@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "de94d743-e2ad-4772-bb43-e0e26b700896",
+    "_postman_id": "6ecd4cee-7090-486c-9860-70d44f9fc811",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -3619,6 +3619,208 @@
               ]
             },
             "description": "View: ParentMessageSendAPIView (apps.messaging.views.messaging)\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        }
+      ]
+    },
+    {
+      "name": "App - Notifications",
+      "item": [
+        {
+          "name": "Device Token [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/device",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "device"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{deviceId}}\",\n  \"fcm_token\": \"Sample fcm token\",\n  \"app_version\": \"Sample app version\",\n  \"device_type\": \"Sample device type\",\n  \"app\": \"Sample app\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{parentToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "View: DeviceTokenAPIView (apps.notifications.views)\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Device Token [DELETE]",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/device?device_id={{deviceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "device"
+              ],
+              "query": [
+                {
+                  "key": "device_id",
+                  "value": "{{deviceId}}",
+                  "disabled": false
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{deviceId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{parentToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "View: DeviceTokenAPIView (apps.notifications.views)\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Notification Inbox [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/inbox",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "inbox"
+              ],
+              "query": [
+                {
+                  "key": "category",
+                  "value": "Sample category",
+                  "disabled": true
+                },
+                {
+                  "key": "unread",
+                  "value": "Sample unread",
+                  "disabled": true
+                }
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{parentToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "View: NotificationInboxAPIView (apps.notifications.views)\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Notification Read [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/read",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "read"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"all\": \"Sample all\",\n  \"notification_ids\": [\n    \"{{notificationId}}\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{parentToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "View: NotificationReadAPIView (apps.notifications.views)\nApp API: uses {{parentToken}}.\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]
@@ -21052,6 +21254,91 @@
       ]
     },
     {
+      "name": "Backoffice - Views",
+      "item": [
+        {
+          "name": "Send Notification [POST]",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/notifications/send",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "notifications",
+                "send"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"targets\": [],\n  \"image_url\": \"https://example.com/file.png\",\n  \"title\": \"Sample title\",\n  \"body\": \"Sample body\",\n  \"data\": \"Sample data\",\n  \"category\": \"Sample category\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "View: SendNotificationAPIView (apps.notifications.views)\nPermission: notification.create\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Notification List [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/notifications",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "notifications"
+              ],
+              "query": [
+                {
+                  "key": "is_automatic",
+                  "value": "false",
+                  "disabled": true
+                },
+                {
+                  "key": "category",
+                  "value": "Sample category",
+                  "disabled": true
+                },
+                {
+                  "key": "search",
+                  "value": "Sample search",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: NotificationListAPIView (apps.notifications.views)\nPermission: notification.view\nBody/query fields are read from the code; example values are placeholders."
+          }
+        }
+      ]
+    },
+    {
       "name": "Backoffice - Vocabbee",
       "item": [
         {
@@ -22662,6 +22949,11 @@
     },
     {
       "key": "noteId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "notificationId",
       "value": "",
       "type": "string"
     }
