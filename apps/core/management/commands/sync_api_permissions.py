@@ -107,6 +107,7 @@ MODULE_PREFIX_MAPPING = {
     "feels": "Feels",
     "activity": "Activities",
     "vocabbee": "Vocabbee",
+    "notification": "Communication Management",
 }
 
 
