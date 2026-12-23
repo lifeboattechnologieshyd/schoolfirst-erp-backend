@@ -135,6 +135,7 @@ from apps.backoffice.views.assessment import (
     DownloadAssessmentQuestionTemplateAPIView, BulkUploadAssessmentQuestionAPIView,
 )
 from apps.fee.views.fee import CompletedStudentFeePaymentsAPIView
+from apps.notifications.views import SendNotificationAPIView, NotificationListAPIView
 
 urlpatterns = [
 
@@ -965,6 +966,10 @@ urlpatterns = [
     path("banner/<uuid:banner_id>",BannerUpdateAPIView.as_view()),
 
     path("banner/<uuid:banner_id>/delete", BannerDeleteAPIView.as_view(),),
+
+    path("notifications/send", SendNotificationAPIView.as_view()),
+
+    path("notifications", NotificationListAPIView.as_view()),
 
 
 

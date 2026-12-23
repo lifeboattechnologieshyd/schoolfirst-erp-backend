@@ -28,7 +28,7 @@ from shared.utils.logger import application_logger
 # =====================================================================
 #  CONSTANTS
 # =====================================================================
-DEFAULT_GENERATED_QUESTIONS = 15
+DEFAULT_GENERATED_QUESTIONS = 40
 MAX_GENERATED_QUESTIONS = 50
 
 LEVEL_ORDER = [

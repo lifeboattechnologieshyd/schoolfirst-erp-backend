@@ -94,6 +94,7 @@ MODULE_PREFIX_MAPPING = {
     "remark_category": "Remarks",
     "student_fee_assignment": "Fee Management",
     "student_fee_payment": "Fee Management",
+    "notification": "Communication Management",
 
     # Dashboards (new module)
     "dashboard": "Dashboard",
@@ -107,6 +108,7 @@ MODULE_PREFIX_MAPPING = {
     "feels": "Feels",
     "activity": "Activities",
     "vocabbee": "Vocabbee",
+
 }
 
 
