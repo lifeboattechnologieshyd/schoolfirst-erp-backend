@@ -38,7 +38,7 @@ for sid, grade_name in FIX.items():
     print(f"{s.name} | {sid}")
 
     if not target:
-        print(f"  SKIP: '{grade_name}' is not a grade of curriculum {s.curriculum.name}")
+        print(f"  SKIP: '{grade_name}' is not a grade of curriculum {s.curriculum.title}")
         continue
 
     clash = CurriculumSubject.objects.filter(

@@ -1,5 +1,6 @@
 from django.db import transaction
 from django.db.models import Q, F
+from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -23,8 +24,11 @@ class FeedLISTAPIView(APIView):
             search = request.query_params.get("search")
             grade_id = request.query_params.get("grade_id")
 
+            today = timezone.localdate()
+
             feeds = Feed.objects.filter(
-                status=Feed.FeedStatus.PUBLISHED
+                status=Feed.FeedStatus.PUBLISHED,
+                posting_date__lte=today,
             )
 
             if category:
@@ -53,7 +57,7 @@ class FeedLISTAPIView(APIView):
                     Q(subject__icontains=search)
                 )
 
-            feeds = feeds.order_by("-posting_date", "-created_at")
+            feeds = feeds.order_by("-updated_at", "-created_at")
 
             total = feeds.count()
 

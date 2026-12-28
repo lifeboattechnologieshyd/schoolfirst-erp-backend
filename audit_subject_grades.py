@@ -15,7 +15,7 @@ def gname(g):
     return g.name if g else "-"
 
 
-subjects = CurriculumSubject.objects.select_related("grade", "curriculum").order_by("curriculum__name", "name")
+subjects = CurriculumSubject.objects.select_related("grade", "curriculum").order_by("curriculum__title", "name")
 if ONLY_CURRICULUM_ID:
     subjects = subjects.filter(curriculum_id=ONLY_CURRICULUM_ID)
 
@@ -36,7 +36,7 @@ for s in subjects:
     problems += 1
     print("\n" + "=" * 90)
     print(f"{s.name} | subject id {s.id}")
-    print(f"  curriculum: {s.curriculum.name} | subject grade NOW: {gname(s.grade)} | deleted: {s.is_deleted}")
+    print(f"  curriculum: {s.curriculum.title} | subject grade NOW: {gname(s.grade)} | deleted: {s.is_deleted}")
     print(f"  subject created {s.created_at:%Y-%m-%d %H:%M} | last edit {s.updated_at:%Y-%m-%d %H:%M} by {getattr(s, 'updated_by_id', None)}")
     print(f"  lessons by grade:     {dict(l_grades)}")
     print(f"  questions by grade:   {dict(q_grades)}")
