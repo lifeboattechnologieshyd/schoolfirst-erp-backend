@@ -2633,6 +2633,12 @@ class TimetableListAPIView(APIView):
 
                         "notes": entry.notes,
 
+                        "is_break": bool(entry.period and entry.period.is_break),
+                        "title": (
+                            entry.subject.name if entry.subject
+                            else entry.notes or (entry.period.name if entry.period else None)
+                        ),
+
                         "status": (
                             entry.status
                         ),
