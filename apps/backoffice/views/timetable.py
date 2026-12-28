@@ -3400,6 +3400,27 @@ class BulkUploadTimetableAPIView(APIView):
                 detached[other.id] = other
 
         return detached
+    def detach_unused_grade_periods(self, school, grade, periods):
+        sheet_period_ids = {p.id for p in periods.values()}
+        detached = {}
+
+        stale = (
+            TimetablePeriod.objects
+            .filter(school=school, status=TimetablePeriod.Status.ACTIVE, grades=grade)
+            .exclude(id__in=sheet_period_ids)
+            .prefetch_related("grades")
+        )
+
+        for other in stale:
+            if {g.id for g in other.grades.all()} == {grade.id}:
+                other.status = TimetablePeriod.Status.INACTIVE     # only this grade -> replaced by the sheet
+                other.save(update_fields=["status", "updated_at"])
+            else:
+                other.grades.remove(grade)                          # shared -> other grades keep it
+
+            detached[other.id] = other
+
+        return detached
 
     # ==============================================================
     # STEP 4: TIMETABLE ROWS
@@ -3636,6 +3657,7 @@ class BulkUploadTimetableAPIView(APIView):
                 periods, period_counts = self.sync_periods(school, grade, period_data)
 
                 detached = self.detach_overlapping_periods(school, grade, periods)
+                detached.update(self.detach_unused_grade_periods(school, grade, periods))
 
                 timetable, timetable_created = Timetable.objects.get_or_create(
                     school=school,
