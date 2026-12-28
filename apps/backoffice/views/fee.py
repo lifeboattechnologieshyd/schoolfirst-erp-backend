@@ -576,6 +576,12 @@ class FeeTemplateListAPIView(APIView):
             queryset = queryset.filter(
                 name__icontains=search,
             )
+        is_active = request.GET.get("is_active")
+
+        if is_active is not None and is_active != "":
+            queryset = queryset.filter(
+                is_active=str(is_active).lower() == "true",
+            )
 
         total = queryset.count()
 
