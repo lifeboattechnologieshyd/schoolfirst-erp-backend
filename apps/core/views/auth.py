@@ -109,6 +109,7 @@ class ADMINSendOTPAPIView(APIView):
             RolesEnum.TEACHER,
             RolesEnum.DRIVER,
             RolesEnum.PRINCIPAL,
+            RolesEnum.ACCOUNTANT
         ]
 
         if not any(role in allowed_roles for role in roles):
