@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A4 portrait; margin: 8mm 10mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "DejaVu Sans", "Noto Sans", "Noto Sans Telugu", sans-serif; font-size: 8.8pt; color: #111; margin: 0; }
+
+  .card { border: 1.6px solid #222; page-break-after: always; height: 279mm; display: flex; flex-direction: column; }
+  .card:last-child { page-break-after: auto; }
+
+  .header { display: flex; align-items: center; border-bottom: 1.2px solid #222; padding: 2mm 3mm; }
+  .header img { height: 17mm; max-width: 34mm; object-fit: contain; margin-right: 3mm; }
+  .school { flex: 1; }
+  .school .name { font-size: 21pt; font-weight: bold; color: {{ school.color }}; line-height: 1.05; }
+  .school .name small { font-size: 11pt; color: #1f3b8a; }
+  .school .line { font-size: 7.5pt; color: #333; }
+
+  .band { display: flex; align-items: center; border-bottom: 1px solid #222; }
+  .band .year { flex: 1; text-align: center; font-weight: bold; font-size: 11pt; padding: 1mm 0; }
+  .band .adm { font-weight: bold; font-size: 10pt; padding: 1mm 3mm; border-left: 1px solid #222; }
+
+  .section-title { background: #d9d9d9; text-align: center; font-weight: bold; font-size: 10pt; padding: 0.8mm 0; border-top: 1px solid #222; border-bottom: 1px solid #222; letter-spacing: 0.5px; }
+
+  .profile { padding: 1.5mm 3mm; }
+  .profile .row { display: flex; margin: 0.8mm 0; }
+  .profile .label { width: 38mm; font-weight: bold; }
+  .profile .value { flex: 1; text-transform: uppercase; }
+  .profile .value2 { width: 55mm; text-transform: uppercase; }
+
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  td, th { border: 1px solid #222; padding: 1mm 1.2mm; text-align: center; }
+  th { font-family: "DejaVu Serif", serif; font-size: 8.3pt; }
+  td.left { text-align: left; }
+  tr.total td { font-weight: bold; }
+
+  .ranges th, .ranges td { font-size: 8.2pt; }
+  .attendance th, .attendance td { font-size: 7.8pt; padding: 0.8mm 0.4mm; }
+  .attendance .label { text-align: left; font-weight: bold; width: 27mm; }
+
+  .remarks { display: flex; border-bottom: 1px solid #222; }
+  .remarks .box { flex: 1; }
+  .remarks .box + .box { border-left: 1px solid #222; }
+  .remarks .head { background: #d9d9d9; text-align: center; font-weight: bold; padding: 0.8mm; border-bottom: 1px solid #222; }
+  .remarks .body { min-height: 20mm; padding: 2mm 3mm; }
+  .remarks .lines { height: 20mm; background: repeating-linear-gradient(to bottom, transparent 0, transparent 6.2mm, #888 6.2mm, #888 6.5mm); margin: 2mm 3mm; }
+
+  .chart { padding: 1.5mm 4mm 0 4mm; }
+  .chart .caption { text-align: center; font-size: 7.5pt; margin-bottom: 1mm; }
+  .chart .box { border: 1px solid #222; padding: 1.5mm 2mm; }
+  .chart .title { text-align: center; font-weight: bold; font-size: 10pt; margin-bottom: 1mm; }
+  .chart table td { font-size: 7pt; padding: 0.5mm; word-break: break-word; }
+  .chart table td.legend { text-align: left; font-weight: bold; width: 32mm; }
+  .swatch { display: inline-block; width: 2.5mm; height: 2.5mm; margin-right: 1mm; vertical-align: middle; }
+
+  .spacer { flex: 1; }
+  .signs { display: flex; justify-content: space-between; padding: 0 5mm 4mm 5mm; }
+  .signs div { width: 40mm; border-top: 1px solid #222; text-align: center; font-size: 8pt; padding-top: 1mm; }
+</style>
+</head>
+<body>
+{% for c in cards %}
+<div class="card">
+  <div class="header">
+    {% if school.logo %}<img src="{{ school.logo }}">{% endif %}
+    <div class="school">
+      <div class="name">{{ school.name }}{% if school.board %} <small>({{ school.board }})</small>{% endif %}</div>
+      {% if school.address %}<div class="line">{{ school.address }}</div>{% endif %}
+      <div class="line">{% if school.phone %}Ph : {{ school.phone }}{% endif %}{% if school.email %} &nbsp; Email: {{ school.email }}{% endif %}</div>
+    </div>
+  </div>
+
+  <div class="band">
+    <div class="year">ACADEMIC YEAR : {{ c.academic_year }}</div>
+    <div class="adm">Admn No ( {{ c.admission_number }} )</div>
+  </div>
+
+  <div class="section-title">:: STUDENT PROFILE ::</div>
+  <div class="profile">
+    <div class="row"><span class="label">STUDENT NAME</span><span class="value">: <b>{{ c.name }}</b></span></div>
+    <div class="row"><span class="label">PARENT'S NAME</span><span class="value">: {{ c.father_name|default:"" }}</span><span class="value2">{{ c.mother_name|default:"" }}</span></div>
+    <div class="row"><span class="label">GRADE &amp; SECTION</span><span class="value">: {{ c.grade }} - {{ c.section }}</span></div>
+  </div>
+
+  <div class="section-title">:: {{ c.exam_name|upper }} : REPORT CARD ::</div>
+  <table>
+    <tr><th style="width:32%">SUBJECTS</th><th>TOTAL MARKS</th><th>OBTAIN MARKS</th><th>GRADE</th><th>GRADE POINT</th><th style="width:22%">PERFORMANCE LEVEL</th></tr>
+    {% for s in c.subjects %}
+    <tr><td class="left">{{ s.name }}</td><td>{{ s.max_marks }}</td><td>{{ s.obtained }}</td><td>{{ s.grade|default:"-" }}</td><td>{{ s.grade_point|default:"-" }}</td><td>{{ s.level|default:"-" }}</td></tr>
+    {% endfor %}
+    <tr class="total"><td class="left">GRAND TOTAL</td><td>{{ c.total.max_marks }}</td><td>{{ c.total.obtained }}</td><td>{{ c.total.grade|default:"-" }}</td><td>{{ c.total.grade_point|default:"-" }}</td><td>{{ c.total.level|default:"-" }}</td></tr>
+  </table>
+
+  {% if c.grade_ranges %}
+  <div class="section-title">GRADE RANGE</div>
+  <table class="ranges">
+    <tr><th style="width:18%">GRADE</th>{% for g in c.grade_ranges %}<td><b>{{ g.grade }}</b></td>{% endfor %}</tr>
+    <tr><th>RANGE (%)</th>{% for g in c.grade_ranges %}<td>{{ g.range }}</td>{% endfor %}</tr>
+  </table>
+  {% endif %}
+
+  <div class="section-title">ATTENDANCE SUMMARY</div>
+  <table class="attendance">
+    <tr><th class="label" style="text-align:left">MONTH</th>{% for m in c.attendance.months %}<th>{{ m.label }}</th>{% endfor %}<th>TOTAL</th><th>PER(%)</th></tr>
+    <tr><td class="label">WORKING DAYS</td>{% for m in c.attendance.months %}<td>{{ m.working|default_if_none:"" }}</td>{% endfor %}<td><b>{{ c.attendance.working }}</b></td><td><b>{% if c.attendance.working %}100%{% endif %}</b></td></tr>
+    <tr><td class="label">DAYS PRESENT</td>{% for m in c.attendance.months %}<td>{{ m.present|default_if_none:"" }}</td>{% endfor %}<td><b>{{ c.attendance.present }}</b></td><td><b>{% if c.attendance.percentage is not None %}{{ c.attendance.percentage }}%{% endif %}</b></td></tr>
+  </table>
+
+  <div class="remarks">
+    <div class="box">
+      <div class="head">CLASS TEACHER'S REMARKS</div>
+      {% if c.teacher_remarks %}<div class="body">{{ c.teacher_remarks }}</div>{% else %}<div class="lines"></div>{% endif %}
+    </div>
+    <div class="box">
+      <div class="head">PARENTS' FEEDBACK</div>
+      <div class="lines"></div>
+    </div>
+  </div>
+
+  <div class="chart">
+    <div class="caption">Graphical Analysis of " <b>{{ c.name }}</b> " Marks</div>
+    <div class="box">
+      <div class="title">STATISTICS</div>
+      <svg width="100%" viewBox="0 0 {{ c.chart.width }} 118" preserveAspectRatio="xMidYMid meet">
+        {% for y in c.chart.grid %}
+        <line x1="{{ c.chart.left }}" x2="{{ c.chart.width }}" y1="{{ y.pos }}" y2="{{ y.pos }}" stroke="#ccc" stroke-width="0.4"/>
+        <text x="{{ c.chart.label_x }}" y="{{ y.pos }}" font-size="8" text-anchor="end" dominant-baseline="middle">{{ y.label }}</text>
+        {% endfor %}
+        {% for b in c.chart.bars %}
+        <rect x="{{ b.x }}" y="{{ b.y }}" width="{{ c.chart.bar_width }}" height="{{ b.h }}" fill="{{ b.color }}"/>
+        {% endfor %}
+      </svg>
+      <table>
+        <tr><td class="legend"></td>{% for s in c.subjects %}<td><b>{{ s.short }}</b></td>{% endfor %}</tr>
+        <tr><td class="legend"><span class="swatch" style="background:#3a3f4b"></span>MAX MARKS</td>{% for s in c.subjects %}<td>{{ s.max_marks }}</td>{% endfor %}</tr>
+        <tr><td class="legend"><span class="swatch" style="background:#9aa3b2"></span>SUB. HIGH SCORE</td>{% for s in c.subjects %}<td>{{ s.class_high|default:"-" }}</td>{% endfor %}</tr>
+        <tr><td class="legend"><span class="swatch" style="background:#5d6676"></span>OBTAINED MARKS</td>{% for s in c.subjects %}<td>{{ s.obtained }}</td>{% endfor %}</tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="spacer"></div>
+  <div class="signs">
+    <div>Class Teacher's Sign.</div><div>Principal's Sign.</div><div>Headmaster's Sign.</div><div>Parent/Guardian's Sign.</div>
+  </div>
+</div>
+{% endfor %}
+</body>
+</html>

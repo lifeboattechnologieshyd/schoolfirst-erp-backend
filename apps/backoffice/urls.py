@@ -43,7 +43,8 @@ from apps.backoffice.views.examination import ExaminationTypeCreateAPIView, Exam
     ExaminationScheduleUpdateAPIView, ExaminationStatusUpdateAPIView, ExaminationMarksUploadAPIView, \
     ExaminationResultListAPIView, GradeSubjectListAPIView, GradeConfigurationCreateAPIView, \
     GradeConfigurationListAPIView, GradeConfigurationUpdateAPIView, GenerateHallTicketAPIView, HallTicketListAPIView, \
-    HallTicketPreviewAPIView, GenerateReportCardAPIView, ReportCardListAPIView, ReportCardPreviewAPIView
+    HallTicketPreviewAPIView, GenerateReportCardAPIView, ReportCardListAPIView, ReportCardPreviewAPIView, \
+    HallTicketPrintAPIView, ReportCardPrintAPIView
 from apps.backoffice.views.fee import CreateFeeTypeAPIView, FeeTypeListAPIView, UpdateFeeTypeAPIView, \
     DeleteFeeTypeAPIView, CreateFeeTemplateAPIView, FeeTemplateListAPIView, FeeTemplateDetailAPIView, \
     UpdateFeeTemplateAPIView, DeleteFeeTemplateAPIView, CreateFeeTemplateItemAPIView, FeeTemplateItemListAPIView, \
@@ -970,6 +971,10 @@ urlpatterns = [
     path("notifications/send", SendNotificationAPIView.as_view()),
 
     path("notifications", NotificationListAPIView.as_view()),
+
+    path("hall-tickets/print", HallTicketPrintAPIView.as_view()),
+
+    path("report-cards/print", ReportCardPrintAPIView.as_view()),
 
 
 

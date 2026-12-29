@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "372e53f2-bef8-46a9-8d06-11c671af111c",
+    "_postman_id": "7c967cec-9edf-426f-a332-add8725548a6",
     "name": "SchoolFirst ERP - All APIs",
     "description": "Generated from the project's urls.py and views (every endpoint, method, query and body field).\n1. Fill baseUrl, mobile/otp (admin or staff), parentMobile/parentOtp (parent).\n2. Run 'Auth & Profile > Admin verify OTP' -> saves token (backoffice APIs).\n3. Run 'Parent verify OTP' -> saves parentToken, kidId, schoolId (app APIs).\n4. Optional query params are included but disabled; enable what you need.\nExample values are placeholders - replace with real data.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -11781,6 +11781,100 @@
               ]
             },
             "description": "View: ReportCardPreviewAPIView (apps.backoffice.views.examination)\nPermission: report_card.view\nRequired query params: examination_id, student_id\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Hall Ticket Print [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/hall-tickets/print",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "hall-tickets",
+                "print"
+              ],
+              "query": [
+                {
+                  "key": "examination_id",
+                  "value": "{{examinationId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "grade_id",
+                  "value": "{{gradeId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "section_id",
+                  "value": "{{sectionId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "student_id",
+                  "value": "{{kidId}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: HallTicketPrintAPIView (apps.backoffice.views.examination)\nPermission: hall_ticket.view\nBody/query fields are read from the code; example values are placeholders."
+          }
+        },
+        {
+          "name": "Report Card Print [GET]",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-School-Id",
+                "value": "{{schoolId}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/backoffice/report-cards/print",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "backoffice",
+                "report-cards",
+                "print"
+              ],
+              "query": [
+                {
+                  "key": "examination_id",
+                  "value": "{{examinationId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "grade_id",
+                  "value": "{{gradeId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "section_id",
+                  "value": "{{sectionId}}",
+                  "disabled": true
+                },
+                {
+                  "key": "student_id",
+                  "value": "{{kidId}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "View: ReportCardPrintAPIView (apps.backoffice.views.examination)\nPermission: report_card.view\nBody/query fields are read from the code; example values are placeholders."
           }
         }
       ]

@@ -10,6 +10,7 @@ from decimal import Decimal,InvalidOperation
 from openpyxl import load_workbook
 from apps.examination.models import ExaminationType, Examination, ExaminationGrade, ExaminationSchedule, \
     ExaminationResult, GradeConfiguration, HallTicket, ReportCard, ExaminationAttendance
+from apps.examination.pdf import render_report_cards, render_hall_tickets
 from apps.school.models.school import Branch, AcademicYear, Grade, Subject, SubjectGrade, Student
 from shared.helpers.family_zone import parse_uuid
 from shared.mixins import CustomResponse, CustomPageNumberPagination
@@ -6950,3 +6951,167 @@ class ReportCardPreviewAPIView(APIView):
             return CustomResponse.errorResponse(
                 description="Failed to fetch report card preview."
             )
+
+
+# ==========================================================
+# Hall ticket + report card PRINT APIs (combined PDF for a class)
+# File: apps/backoffice/views/examination.py  (add at the end)
+#
+# Add to the imports at the top of the file:
+#     from apps.examination.pdf import render_hall_tickets, render_report_cards
+#     (HttpResponse, HallTicket, ReportCard, parse_uuid are already imported there)
+#
+# GET backoffice/hall-tickets/print?examination_id=..&grade_id=..[&section_id=..][&student_id=..]
+# GET backoffice/report-cards/print?examination_id=..&grade_id=..[&section_id=..][&student_id=..]
+#   -> application/pdf (opens in the browser, ready to print)
+# ==========================================================
+
+
+def print_filters(request):
+    """Common query params. Returns (filters dict, error message)."""
+    params = request.query_params
+    filters = {}
+
+    for key in ("examination_id", "grade_id", "section_id", "student_id"):
+        value = params.get(key)
+        if not value:
+            continue
+        parsed = parse_uuid(value)
+        if parsed is None:
+            return None, f"Invalid {key}."
+        filters[key] = parsed
+
+    if "examination_id" not in filters:
+        return None, "examination_id is required."
+
+    if "grade_id" not in filters and "student_id" not in filters:
+        return None, "grade_id or student_id is required."
+
+    return filters, None
+
+
+def apply_print_filters(queryset, filters):
+    queryset = queryset.filter(examination_id=filters["examination_id"])
+    if "grade_id" in filters:
+        queryset = queryset.filter(student__grade_id=filters["grade_id"])
+    if "section_id" in filters:
+        queryset = queryset.filter(student__section_id=filters["section_id"])
+    if "student_id" in filters:
+        queryset = queryset.filter(student_id=filters["student_id"])
+    return queryset.order_by(
+        "student__grade__display_order",
+        "student__section__name",
+        "student__roll_number",
+        "student__name",
+    )
+
+
+def pdf_response(pdf_bytes, filename):
+    response = HttpResponse(pdf_bytes, content_type="application/pdf")
+    response["Content-Disposition"] = f'inline; filename="{filename}"'
+    return response
+
+
+class HallTicketPrintAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "hall_ticket.view"
+
+    def get(self, request):
+        school = request.school
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        filters, error = print_filters(request)
+        if error:
+            return CustomResponse.errorResponse(description=error)
+
+        hall_tickets = apply_print_filters(
+            HallTicket.objects
+            .filter(examination__school=school)
+            .exclude(status=HallTicket.Status.CANCELLED)
+            .select_related(
+                "examination__academic_year",
+                "student__grade",
+                "student__section",
+            ),
+            filters,
+        )
+
+        count = hall_tickets.count()
+        if count == 0:
+            return CustomResponse.errorResponse(
+                description="No hall tickets found. Generate hall tickets first."
+            )
+
+        try:
+            pdf_bytes = render_hall_tickets(hall_tickets, school)
+        except Exception as e:
+            application_logger.exception(
+                "hall_ticket_print_failed",
+                school_id=str(school.id),
+                examination_id=str(filters["examination_id"]),
+                error=str(e),
+            )
+            return CustomResponse.errorResponse(description="Unable to generate hall tickets PDF.")
+
+        application_logger.info(
+            "hall_ticket_printed",
+            school_id=str(school.id),
+            examination_id=str(filters["examination_id"]),
+            count=count,
+            requested_by=str(request.user.id),
+        )
+        return pdf_response(pdf_bytes, "hall_tickets.pdf")
+
+
+class ReportCardPrintAPIView(APIView):
+    permission_classes = [IsAuthenticated, HasPermission]
+    required_permission = "report_card.view"
+
+    def get(self, request):
+        school = request.school
+        if school is None:
+            return CustomResponse.errorResponse(description="School not found.")
+
+        filters, error = print_filters(request)
+        if error:
+            return CustomResponse.errorResponse(description=error)
+
+        report_cards = apply_print_filters(
+            ReportCard.objects
+            .filter(examination__school=school)
+            .select_related(
+                "examination__school",
+                "examination__academic_year",
+                "student__grade",
+                "student__section",
+                "grade_configuration",
+            ),
+            filters,
+        )
+
+        count = report_cards.count()
+        if count == 0:
+            return CustomResponse.errorResponse(
+                description="No report cards found. Generate report cards first."
+            )
+
+        try:
+            pdf_bytes = render_report_cards(report_cards, school)
+        except Exception as e:
+            application_logger.exception(
+                "report_card_print_failed",
+                school_id=str(school.id),
+                examination_id=str(filters["examination_id"]),
+                error=str(e),
+            )
+            return CustomResponse.errorResponse(description="Unable to generate report cards PDF.")
+
+        application_logger.info(
+            "report_card_printed",
+            school_id=str(school.id),
+            examination_id=str(filters["examination_id"]),
+            count=count,
+            requested_by=str(request.user.id),
+        )
+        return pdf_response(pdf_bytes, "report_cards.pdf")
