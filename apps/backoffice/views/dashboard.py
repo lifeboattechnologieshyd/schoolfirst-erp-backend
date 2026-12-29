@@ -1740,6 +1740,18 @@ class ExamResultsAnalyticsAPIView(APIView):
                 .select_related("examination_type")
                 .order_by("start_date", "created_at")
             )
+            # Completed exams of the year with NO marks yet (dropdown only)
+            pending_exams = list(
+                Examination.objects
+                .filter(
+                    school=school,
+                    academic_year=academic_year,
+                    status=Examination.Status.COMPLETED,
+                )
+                .exclude(id__in=exam_ids_with_results)
+                .select_related("examination_type")
+                .order_by("start_date", "created_at")
+            )
 
             filter_options = {
                 "academic_year": {"id": str(academic_year.id), "name": academic_year.name},
@@ -1750,8 +1762,13 @@ class ExamResultsAnalyticsAPIView(APIView):
                         "examination_type": exam.examination_type.name if exam.examination_type else None,
                         "start_date": exam.start_date,
                         "status": exam.status,
+                        "has_results": exam.id in exam_ids_with_results,
+
                     }
-                    for exam in exams
+                    for exam in sorted(
+                        exams + pending_exams,
+                        key=lambda e: (e.start_date, e.created_at),
+                    )
                 ],
                 "grades": [
                     {"id": str(grade.id), "name": grade.name}
@@ -1761,23 +1778,42 @@ class ExamResultsAnalyticsAPIView(APIView):
                 ],
             }
 
-            if not exams:
-                return CustomResponse.successResponse(
-                    data={
-                        "filters": filter_options,
-                        "selected_examination": None,
-                        "summary": None,
-                        "class_performance": [],
-                        "term_trend": [],
-                        "subject_performance": [],
-                    },
-                    description="No results found for the selected filters.",
-                )
+            empty_data = {
+                "filters": filter_options,
+                "selected_examination": None,
+                "summary": None,
+                "class_performance": [],
+                "term_trend": [],
+                "subject_performance": [],
+            }
 
             # Selected exam (Term dropdown) - default: latest with results
             examination_id = params.get("examination_id")
+            examination_uuid = parse_uuid(examination_id) if examination_id else None
+
+            # A completed exam with no marks yet -> empty state, not an error
+            pending = next((e for e in pending_exams if e.id == examination_uuid), None)
+            if pending:
+                empty_data["selected_examination"] = {
+                    "id": str(pending.id),
+                    "name": pending.name,
+                    "status": pending.status,
+                    "start_date": pending.start_date,
+                    "end_date": pending.end_date,
+                    "has_results": False,
+                }
+                return CustomResponse.successResponse(
+                    data=empty_data,
+                    description="Marks not entered yet for this examination.",
+                )
+
+            if not exams:
+                return CustomResponse.successResponse(
+                    data=empty_data,
+                    description="No results found for the selected filters.",
+                )
+
             if examination_id:
-                examination_uuid = parse_uuid(examination_id)
                 selected = next((e for e in exams if e.id == examination_uuid), None)
                 if selected is None:
                     return CustomResponse.errorResponse(
