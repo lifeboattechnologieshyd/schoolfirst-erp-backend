@@ -56,6 +56,12 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     cron \
     libpq5 \
     procps \
+    libpango-1.0-0 \
+    libpangoft2-1.0-0 \
+    libharfbuzz0b \
+    libharfbuzz-subset0 \
+    fonts-dejavu-core \
+    fonts-noto-core \
     && apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false \
     && rm -rf /var/lib/apt/lists/*
 
