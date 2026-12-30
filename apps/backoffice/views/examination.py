@@ -25,6 +25,9 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
 
+from shared.utils.pdf import save_pdf
+
+
 class ExaminationTypeCreateAPIView(APIView):
     permission_classes = [IsAuthenticated,HasPermission]
 
