@@ -7136,5 +7136,5 @@ class ReportCardPrintAPIView(APIView):
             folder=f"exams/{filters['examination_id']}/prints",
             filename="hall_tickets",
             count=count,
-            description="Hall tickets PDF generated successfully.",
+            description=" ReportCard PDF generated successfully.",
         )
