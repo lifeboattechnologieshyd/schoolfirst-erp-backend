@@ -7006,10 +7006,18 @@ def apply_print_filters(queryset, filters):
     )
 
 
-def pdf_response(pdf_bytes, filename):
-    response = HttpResponse(pdf_bytes, content_type="application/pdf")
-    response["Content-Disposition"] = f'inline; filename="{filename}"'
-    return response
+def pdf_response(request, pdf_bytes, folder, filename, count, description):
+    """Default: save to storage and return JSON with the URL. ?format=pdf -> raw PDF file."""
+    if request.query_params.get("format") == "pdf":
+        response = HttpResponse(pdf_bytes, content_type="application/pdf")
+        response["Content-Disposition"] = f'inline; filename="{filename}.pdf"'
+        return response
+
+    url = save_pdf(pdf_bytes, folder, filename)
+    return CustomResponse.successResponse(
+        data={"pdf_url": url, "count": count},
+        description=description,
+    )
 
 
 class HallTicketPrintAPIView(APIView):
@@ -7061,7 +7069,13 @@ class HallTicketPrintAPIView(APIView):
             count=count,
             requested_by=str(request.user.id),
         )
-        return pdf_response(pdf_bytes, "hall_tickets.pdf")
+        return pdf_response(
+            request, pdf_bytes,
+            folder=f"exams/{filters['examination_id']}/prints",
+            filename="hall_tickets",
+            count=count,
+            description="Hall tickets PDF generated successfully.",
+        )
 
 
 class ReportCardPrintAPIView(APIView):
@@ -7114,4 +7128,10 @@ class ReportCardPrintAPIView(APIView):
             count=count,
             requested_by=str(request.user.id),
         )
-        return pdf_response(pdf_bytes, "report_cards.pdf")
+        return pdf_response(
+            request, pdf_bytes,
+            folder=f"exams/{filters['examination_id']}/prints",
+            filename="hall_tickets",
+            count=count,
+            description="Hall tickets PDF generated successfully.",
+        )
