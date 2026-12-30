@@ -24,6 +24,7 @@ from apps.school.models import School
 from apps.school.models.school import AcademicYear, Grade, Section, Student, StudentDocument, Staff, StaffDocument, \
     Branch, Subject, SchoolDocumentType, SchoolDocument, SubjectGrade, SchoolBanner
 from apps.timetable.models import TimetableEntry, Timetable, TimetableSubstitution
+from apps.transport.models import VehicleAssignment
 from apps.vocabbee.models import Grades
 from shared.enums.roles import RolesEnum
 from shared.helpers.family_zone import parse_uuid
@@ -5187,6 +5188,59 @@ class GetStaffAPIView(APIView):
                 staffs,
                 request,
             )
+            today = timezone.localdate()
+            page_staff_ids = [staff.id for staff in paginated_staffs]
+
+            transport_map = {}
+
+            assignments = (
+                VehicleAssignment.objects
+                .filter(
+                    school=school,
+                    status=VehicleAssignment.Status.ACTIVE,
+                )
+                .filter(
+                    Q(driver_id__in=page_staff_ids)
+                    | Q(attendant_id__in=page_staff_ids)
+                )
+                .filter(
+                    Q(effective_from__isnull=True) | Q(effective_from__lte=today)
+                )
+                .filter(
+                    Q(effective_to__isnull=True) | Q(effective_to__gte=today)
+                )
+                .select_related("vehicle", "route")
+                .order_by("-effective_from")
+            )
+
+            for assignment in assignments:
+
+                item = {
+                    "assignment_id": str(assignment.id),
+                    "vehicle": {
+                        "id": str(assignment.vehicle.id),
+                        "vehicle_number": assignment.vehicle.vehicle_number,
+                        "registration_number": assignment.vehicle.registration_number,
+                    },
+                    "route": {
+                        "id": str(assignment.route.id),
+                        "route_name": assignment.route.route_name,
+                        "route_code": assignment.route.route_code,
+                        "shift": assignment.route.shift,
+                    },
+                    "effective_from": assignment.effective_from,
+                    "effective_to": assignment.effective_to,
+                }
+
+                if assignment.driver_id in page_staff_ids:
+                    transport_map.setdefault(assignment.driver_id, []).append(
+                        {**item, "assigned_as": "DRIVER"}
+                    )
+
+                if assignment.attendant_id and assignment.attendant_id in page_staff_ids:
+                    transport_map.setdefault(assignment.attendant_id, []).append(
+                        {**item, "assigned_as": "BUS_ATTENDANT"}
+                    )
 
             data = []
 
@@ -5231,6 +5285,17 @@ class GetStaffAPIView(APIView):
                         if staff.branch
                         else None
                     ),
+                    "assigned_vehicle": (
+                        transport_map[staff.id][0]["vehicle"]
+                        if staff.id in transport_map
+                        else None
+                    ),
+                    "assigned_route": (
+                        transport_map[staff.id][0]["route"]
+                        if staff.id in transport_map
+                        else None
+                    ),
+                    "transport_assignments": transport_map.get(staff.id, []),
                     "created_at": staff.created_at,
                 })
 

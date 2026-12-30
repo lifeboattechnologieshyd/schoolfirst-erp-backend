@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A4 portrait; margin: 8mm 9mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "DejaVu Sans", "Noto Sans", "Noto Sans Telugu", sans-serif; font-size: 8.5pt; color: #111; margin: 0; }
+
+  .page { page-break-after: always; }
+  .page:last-child { page-break-after: auto; }
+
+  .ticket { border: 1.6px solid #222; min-height: 90mm; margin-bottom: 4mm; padding: 0; page-break-inside: avoid; }
+
+  .header { display: flex; align-items: center; border-bottom: 1.2px solid #222; padding: 1.5mm 3mm; height: 17mm; }
+  .header img { height: 14mm; max-width: 30mm; object-fit: contain; margin-right: 3mm; }
+  .school { flex: 1; }
+  .school .name { font-size: 17pt; font-weight: bold; color: {{ school.color }}; letter-spacing: 0.5px; line-height: 1.05; }
+  .school .name small { font-size: 10pt; color: #1f3b8a; font-weight: bold; letter-spacing: 0; }
+  .school .line { font-size: 7pt; color: #333; }
+
+  .title { text-align: center; font-weight: bold; font-size: 9.5pt; border-bottom: 1.2px solid #222; padding: 0.8mm 0; }
+
+  .student { padding: 1mm 3mm 0.5mm 3mm; }
+  .student .row { display: flex; margin: 0.6mm 0; }
+  .student .label { font-weight: bold; width: 31mm; }
+  .student .value { flex: 1; text-transform: uppercase; }
+  .student .cell { flex: 1; display: flex; }
+  .student .cell .label { width: auto; margin-right: 2mm; }
+
+  table.papers { width: calc(100% - 6mm); margin: 0.8mm 3mm; border-collapse: collapse; table-layout: fixed; }
+  table.papers td { border: 1px solid #222; text-align: center; padding: 0.6mm 0.5mm; }
+  td.date { font-weight: bold; font-size: 8.5pt; line-height: 1.25; }
+  td.time { font-weight: bold; font-size: 6.6pt; }
+  td.subject { font-size: 8.5pt; text-transform: uppercase; }
+  td.sign { font-size: 7.5pt; color: #333; height: 5.5mm; }
+  td.blank { height: 5mm; }
+
+  table.signs { width: calc(100% - 6mm); margin: 2mm 3mm 0 3mm; border-collapse: collapse; table-layout: fixed; }
+  table.signs td { border: 1px solid #222; text-align: center; padding: 0.6mm; font-size: 8pt; }
+  table.signs tr.space td { height: 7mm; }
+</style>
+</head>
+<body>
+{% for page in pages %}
+<div class="page">
+  {% for t in page %}
+  <div class="ticket">
+    <div class="header">
+      {% if school.logo %}<img src="{{ school.logo }}">{% endif %}
+      <div class="school">
+        <div class="name">{{ school.name }}{% if school.board %} <small>({{ school.board }})</small>{% endif %}</div>
+        {% if school.address %}<div class="line">{{ school.address }}</div>{% endif %}
+        <div class="line">{% if school.phone %}Ph : {{ school.phone }}{% endif %}{% if school.email %} &nbsp; Email: {{ school.email }}{% endif %}</div>
+      </div>
+    </div>
+
+    <div class="title">{{ t.exam_name|upper }} HALL TICKET :: {{ t.academic_year }}</div>
+
+    <div class="student">
+      <div class="row"><span class="label">NAME :</span><span class="value"><b>{{ t.name }}</b></span></div>
+      <div class="row"><span class="label">FATHER NAME :</span><span class="value">{{ t.father_name|default:"" }}</span></div>
+      <div class="row">
+        <div class="cell"><span class="label">ADMN NO :</span><span class="value">{{ t.admission_number }}</span></div>
+        <div class="cell"><span class="label">CLASS :</span><span class="value"><b>{{ t.grade }}</b></span></div>
+        <div class="cell"><span class="label">SECTION :</span><span class="value">{{ t.section }}</span></div>
+        {% if t.hall_ticket_number %}<div class="cell"><span class="label">H.T. NO :</span><span class="value">{{ t.hall_ticket_number }}</span></div>{% endif %}
+      </div>
+    </div>
+
+    {% for row in t.rows %}
+    <table class="papers">
+      <tr>{% for p in row %}<td class="date">{% if p %}{{ p.date|date:"d-m-Y" }}<br>{{ p.day }}{% else %}-{% endif %}</td>{% endfor %}</tr>
+      <tr>{% for p in row %}<td class="time">{% if p %}{{ p.time }}{% else %}-{% endif %}</td>{% endfor %}</tr>
+      <tr>{% for p in row %}<td class="subject">{% if p %}{{ p.subject }}{% else %}-{% endif %}</td>{% endfor %}</tr>
+      <tr>{% for p in row %}<td class="sign">{% if p %}INV. SIGN.{% else %}-{% endif %}</td>{% endfor %}</tr>
+      <tr>{% for p in row %}<td class="blank"></td>{% endfor %}</tr>
+    </table>
+    {% endfor %}
+
+    <table class="signs">
+      <tr class="space"><td></td><td></td><td></td></tr>
+      <tr><td>Student's Sign.</td><td>Parent's Sign.</td><td>Class Teacher's Sign.</td></tr>
+      <tr><td>Date: {{ t.issue_date|date:"d-m-Y" }}</td><td>Date: {{ t.issue_date|date:"d-m-Y" }}</td><td>Date: {{ t.issue_date|date:"d-m-Y" }}</td></tr>
+    </table>
+  </div>
+  {% endfor %}
+</div>
+{% endfor %}
+</body>
+</html>
