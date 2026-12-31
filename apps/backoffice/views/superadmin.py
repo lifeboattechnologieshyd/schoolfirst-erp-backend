@@ -1055,7 +1055,7 @@ class CreateSchoolAPIView(APIView):
 
                 # Get SCHOOL_ADMIN role
                 school_admin_role = Roles.objects.filter(
-                    role_name=RolesEnum.SCHOOL_ADMIN.value
+                    role_name=RolesEnum.SCHOOL_ADMIN
                 ).first()
 
                 if not school_admin_role:
