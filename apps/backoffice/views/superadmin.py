@@ -775,10 +775,7 @@ class CreateOrganizationAPIView(APIView):
                 description="Phone number cannot exceed 20 characters."
             )
 
-        if status not in Organization.Status.values:
-            return CustomResponse.errorResponse(
-                description="Invalid organization status."
-            )
+
 
         try:
             with transaction.atomic():
