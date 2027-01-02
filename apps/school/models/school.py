@@ -1141,7 +1141,7 @@ class Staff(AuditModel):
 
     experience = models.DecimalField(max_digits=5,decimal_places=1,default=0, )
 
-    joining_date = models.DateField()
+    joining_date = models.DateField(null=True,blank=True,)
 
     status = models.CharField(max_length=20,choices=Status.choices,default=Status.ACTIVE,)
 

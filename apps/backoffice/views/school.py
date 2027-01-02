@@ -4697,7 +4697,7 @@ class BulkUploadStaffAPIView(APIView):
                 "name",
                 "gender",
                 "mobile",
-                "joining_date",
+                # "joining_date",
                 "department",
             ]
 
@@ -4777,7 +4777,7 @@ class BulkUploadStaffAPIView(APIView):
                     )
 
                     joining_date = self.parse_date(
-                        data.get("joining_date")
+                        data.get("joining_date") or ""
                     )
 
                     department = str(
