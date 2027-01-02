@@ -4830,8 +4830,8 @@ class BulkUploadStaffAPIView(APIView):
                     if not mobile:
                         raise ValueError("Mobile number is required")
 
-                    if not joining_date:
-                        raise ValueError("Joining date is required")
+                    # if not joining_date:
+                    #     raise ValueError("Joining date is required")
 
                     if not department:
                         raise ValueError("Department is required")
