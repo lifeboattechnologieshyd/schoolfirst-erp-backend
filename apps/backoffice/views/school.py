@@ -1693,7 +1693,7 @@ class CreateStudentAPIView(APIView):
             "name",
             "gender",
             "date_of_birth",
-            "admission_date",
+            # "admission_date",
         ]
 
         for field in required_fields:
@@ -2247,7 +2247,7 @@ class BulkUploadStudentAPIView(APIView):
             "Name",
             "Gender",
             "Date Of Birth",
-            "Admission Date",
+            # "Admission Date",
             "Fee Concession",
         ]
 
@@ -2457,14 +2457,14 @@ class BulkUploadStudentAPIView(APIView):
                 )
 
                 admission_date = self.parse_date(
-                    data.get("Admission Date")
+                    data.get("Admission Date") or None
                 )
 
                 if not date_of_birth:
                     raise ValueError("Date of birth is required.")
 
-                if not admission_date:
-                    raise ValueError("Admission date is required.")
+                # if not admission_date:
+                #     raise ValueError("Admission date is required.")
 
                 # ------------------------------------------
                 # BLOOD GROUP VALIDATION
@@ -3216,7 +3216,7 @@ class StudentListAPIView(APIView):
                     "nationality": student.nationality,
                     "caste": student.caste,
                     "mother_tongue":student.mother_tongue,
-                    "admission_date":student.admission_date,
+                    "admission_date":student.admission_date ,
                     "address":student.address,
                     "email":student.email,
                     "religion":student.religion,

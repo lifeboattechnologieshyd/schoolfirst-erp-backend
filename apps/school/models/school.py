@@ -675,7 +675,7 @@ class Student(AuditModel):
         default=EnrollmentType.NEW,
     )
 
-    admission_date = models.DateField()
+    admission_date = models.DateField(null=True,blank=True)
 
     status = models.CharField(
         max_length=20,
